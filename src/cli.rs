@@ -104,11 +104,14 @@ where
             }
             Long("page-size") => {
                 let s = val(&mut p)?;
-                let n: u64 = s
-                    .parse()
-                    .map_err(|_| Error::Cli("invalid argument to --page-size".into()))?;
-                if n == 0 {
-                    return Err(Error::Cli("invalid argument to --page-size".into()));
+                let n: u64 = s.parse().map_err(|_| {
+                    Error::Cli("invalid argument to --page-size: not a number".into())
+                })?;
+                if !crate::layout::page_size_valid(n) {
+                    return Err(Error::Cli(format!(
+                        "invalid argument to --page-size {n}: the target machine's page size, \
+                         a power of two between 4096 and 2097152"
+                    )));
                 }
                 args.page_size = Some(n);
             }
@@ -168,7 +171,7 @@ pub const HELP: &str = "\
 syntax: formatelf
   [--set-interpreter FILENAME]
   [--set-entry-stub FILE]
-  [--page-size SIZE]
+  [--page-size SIZE]                (target machine's page size: a power of two, 4096..2097152)
   [--print-interpreter]
   [--print-os-abi]
   [--set-os-abi ABI]
@@ -253,9 +256,23 @@ mod tests {
         assert_eq!(a.ops, vec![Operation::SetRpath("/from/file".into())]);
     }
 
+    /// `--page-size` declares the target machine's page size: a power of two
+    /// from 4 KiB (smaller values would make the header LOAD unmappable) up to
+    /// 2 MiB (the largest max-page-size linkers record).
     #[test]
-    fn page_size_rejects_zero() {
-        assert!(parse(os(&["--page-size", "0", "main"])).is_err());
+    fn page_size_must_be_a_page() {
+        for bad in ["0", "1", "2", "3", "4095", "4194304", "x", "-4096"] {
+            assert!(
+                parse(os(&["--page-size", bad, "main"])).is_err(),
+                "accepted --page-size {bad}"
+            );
+        }
+        for good in ["4096", "65536", "2097152"] {
+            let Parsed::Run(a) = parse(os(&["--page-size", good, "main"])).unwrap() else {
+                panic!("expected Run")
+            };
+            assert!(a.page_size.is_some());
+        }
     }
 
     #[test]

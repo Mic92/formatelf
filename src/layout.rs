@@ -235,6 +235,18 @@ fn pht_fits_in_place(image: &ElfImage<'_>) -> bool {
 /// two is a corrupted header, not a promise to keep.
 const MAX_ALIGN: u64 = 1 << 21;
 
+/// Smallest page size `--page-size` may declare.
+const MIN_PAGE: u64 = 0x1000;
+
+/// Whether `n` is a page size the engine will work with: a power of two
+/// between 4 KiB and 2 MiB. `--page-size` declares the page size of the
+/// target machine (the kernel maps at that granularity; linkers round
+/// segments to it), not a request for coarser alignment.
+#[must_use]
+pub fn page_size_valid(n: u64) -> bool {
+    n.is_power_of_two() && (MIN_PAGE..=MAX_ALIGN).contains(&n)
+}
+
 /// Whether an output of `total` bytes is in proportion to its input: a
 /// relayout copies each moved section once and pads to the alignment, so
 /// anything beyond that (a hostile `p_align`, a BSS of 2^64) is a bug or an
@@ -249,8 +261,9 @@ fn within_budget(orig_len: u64, copied: u64, headers: u64, total: u64, page: u64
 }
 
 /// # Errors
-/// Returns an error for an ELF type that cannot be relaid out, a relayout out
-/// of proportion with its input, or propagates a verification failure.
+/// Returns an error for an ELF type that cannot be relaid out, a `page_size`
+/// that is not a page size, a relayout out of proportion with its input, or
+/// propagates a verification failure.
 pub fn plan(
     image: &mut ElfImage<'_>,
     original: &[u8],
@@ -258,6 +271,13 @@ pub fn plan(
     debug: bool,
     no_clobber: bool,
 ) -> Result<serialize::Placement> {
+    if let Some(p) = page_size
+        && !page_size_valid(p)
+    {
+        return Err(Error::Cli(format!(
+            "invalid page size {p:#x}: must be a power of two between {MIN_PAGE:#x} and {MAX_ALIGN:#x}"
+        )));
+    }
     let grown = grown_sections(image);
     // A pushed program header (e.g. a new PT_GNU_STACK) does not grow any
     // section but still needs room for the table.

@@ -265,11 +265,16 @@ where
             }
             Long("page-size") => {
                 let s = p.value().map_err(cli)?;
-                cfg.page_size = Some(
-                    s.to_string_lossy()
-                        .parse()
-                        .map_err(|_| Error::Cli("auto-formatelf: invalid --page-size".into()))?,
-                );
+                let n: u64 = s
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|_| Error::Cli("auto-formatelf: invalid --page-size".into()))?;
+                if !crate::layout::page_size_valid(n) {
+                    return Err(Error::Cli(format!(
+                        "auto-formatelf: invalid --page-size {n}: the target machine's page size"
+                    )));
+                }
+                cfg.page_size = Some(n);
             }
             // Trailing patchelf flags; formatelf needs none of them, so drop.
             Long("extra-args") => while p.value().is_ok() {},
