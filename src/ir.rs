@@ -61,6 +61,23 @@ impl Endian {
     }
 }
 
+/// Page size of the architecture `machine` codes as (the smallest one, where
+/// it varies). The layout engine shifts and rounds by whole pages of this size,
+/// matching what the kernel maps; a segment's `p_align` is only a linker hint
+/// and may be larger.
+#[must_use]
+pub fn page_size(machine: u16) -> u64 {
+    // Mirrors patchelf/gold: these architectures ship with 64 KiB pages.
+    const EM_PPC: u16 = 20;
+    const EM_PPC64: u16 = 21;
+    const EM_AARCH64: u16 = 183;
+    const EM_MIPS: u16 = 8;
+    match machine {
+        EM_PPC | EM_PPC64 | EM_AARCH64 | EM_MIPS => 0x1_0000,
+        _ => 0x1000,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Encoding {
     pub class: Class,
@@ -133,8 +150,10 @@ pub mod sht {
 }
 
 pub mod shf {
+    pub const WRITE: u64 = 0x1;
     pub const ALLOC: u64 = 0x2;
     pub const EXECINSTR: u64 = 0x4;
+    pub const TLS: u64 = 0x400;
 }
 
 pub mod et {

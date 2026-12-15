@@ -34,6 +34,13 @@ const ADDR_TAGS: &[i64] = &[
 /// Returns an error if the image violates a structural invariant the loader
 /// relies on. `total` is the size of the file that will be written.
 pub fn run(image: &ElfImage<'_>, total: u64) -> Result<()> {
+    run_with_page(image, total, crate::ir::page_size(image.ehdr.machine))
+}
+
+/// Like [`run`], with the page size the layout engine rounded to (`--page-size`
+/// overrides the architecture default). It caps the congruence modulus: a
+/// segment shifted by whole pages of that size is what the kernel maps.
+pub(crate) fn run_with_page(image: &ElfImage<'_>, total: u64, page: u64) -> Result<()> {
     let loads: Vec<_> = image
         .phdrs
         .iter()
@@ -47,8 +54,14 @@ pub fn run(image: &ElfImage<'_>, total: u64) -> Result<()> {
         }
     }
 
+    // The kernel maps segments at page granularity, so a segment's file offset
+    // and address must agree modulo the page. `p_align` is only a linker hint
+    // and may be larger (x86_64's 2 MiB max-page-size); the layout engine shifts
+    // by whole pages, so it is not the modulus here. A smaller `p_align` on an
+    // architecture with larger pages is honoured as-is.
     for p in &loads {
-        if p.align > 1 && (p.vaddr % p.align) != (p.offset % p.align) {
+        let modulus = p.align.max(1).min(page);
+        if p.vaddr % modulus != p.offset % modulus {
             return Err(fail("PT_LOAD offset/vaddr not page-congruent"));
         }
         if p.flags & pf::W != 0 && p.flags & pf::X != 0 {
