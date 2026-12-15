@@ -9,10 +9,14 @@
 //! * the section header table ends exactly at EOF;
 //! * re-patching reuses the earlier region instead of stacking another;
 //! * an executable's header LOAD sits one page below the original image and is
-//!   grown in place on later runs.
+//!   grown in place on later runs;
+//! * hostile headers (a `p_align` of 2^30) cannot blow the output up, and a
+//!   refused relayout leaves no temporary file behind.
 //!
 //! The binutils checks need `strip`/`objcopy` for the fixtures' architecture
 //! (`x86_64`), so they skip on other hosts and when the tools are absent.
+//! The header surgery below assumes the ELF64 little-endian layout of the
+//! fixtures.
 
 mod fixtures;
 
@@ -367,4 +371,116 @@ fn segments_follow_their_sections() {
         .unwrap()
         .val;
     assert_eq!(strtab, img.shdrs[dynstr].addr);
+}
+
+/// Byte offset of program header `idx` in an ELF64 little-endian file.
+fn phdr_at(img: &formatelf::ir::ElfImage<'_>, idx: usize) -> usize {
+    usize::try_from(img.ehdr.phoff).unwrap() + idx * usize::from(img.ehdr.phentsize)
+}
+
+/// Overwrite the `p_align` of program header `idx` (ELF64 little-endian).
+fn set_align(data: &mut [u8], at: usize, v: u64) {
+    data[at + 48..at + 56].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Overwrite the `p_flags` of program header `idx`.
+fn set_flags(data: &mut [u8], at: usize, flags: u32) {
+    data[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+}
+
+/// A `PT_LOAD` claiming an absurd alignment must not drive the appended
+/// region's placement: the output stays in proportion and the new LOAD gets
+/// the page size, as with the reference implementation.
+#[test]
+fn huge_load_alignment_is_ignored() {
+    if !zig_available() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("invariants-bad-align");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bin");
+    for bad in [1 << 30, 1 << 32, 1 << 63] {
+        std::fs::copy(fixtures::sample("exe-dyn-le"), &file).unwrap();
+        let mut data = std::fs::read(&file).unwrap();
+        let img = parser::parse(&data).unwrap();
+        let load = img.phdrs.iter().position(|p| p.p_type == pt::LOAD).unwrap();
+        let page = formatelf::ir::page_size(img.ehdr.machine);
+        let at = phdr_at(&img, load);
+        drop(img);
+        set_align(&mut data, at, bad);
+        std::fs::write(&file, &data).unwrap();
+        let before = data.len() as u64;
+
+        let rpath = long_rpath(300);
+        let st = Command::new(ours())
+            .args(["--set-rpath", &rpath])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(st.success(), "p_align {bad:#x}: patch failed");
+        let after = std::fs::metadata(&file).unwrap().len();
+        assert!(
+            after < before + rpath.len() as u64 + 64 * 0x1000,
+            "p_align {bad:#x}: output grew from {before} to {after}"
+        );
+        let img = read(&file);
+        let new_load = loads(&img).into_iter().max_by_key(|p| p.offset).unwrap();
+        assert_eq!(new_load.align, page, "p_align {bad:#x}: new LOAD alignment");
+        drop(img);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("bin")],
+            "p_align {bad:#x}: temporary file left behind"
+        );
+        assert_runs(&file);
+    }
+}
+
+/// A relayout the engine refuses must leave the input untouched and create no
+/// temporary file. The trigger here is the verifier: a writable+executable
+/// `PT_LOAD` is rejected before anything is written.
+#[test]
+fn refused_relayout_leaves_no_temp_file() {
+    if !zig_available() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("invariants-refused");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bin");
+    std::fs::copy(fixtures::sample("exe-dyn-le"), &file).unwrap();
+
+    let mut data = std::fs::read(&file).unwrap();
+    let img = parser::parse(&data).unwrap();
+    let text = img
+        .phdrs
+        .iter()
+        .position(|p| p.p_type == pt::LOAD && p.flags & pf::X != 0)
+        .unwrap();
+    let at = phdr_at(&img, text);
+    drop(img);
+    set_flags(&mut data, at, pf::R | pf::W | pf::X);
+    std::fs::write(&file, &data).unwrap();
+
+    let out = Command::new(ours())
+        .args(["--set-rpath", "/x"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a W+X LOAD must be refused");
+    assert_eq!(std::fs::read(&file).unwrap(), data, "input was modified");
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![std::ffi::OsString::from("bin")],
+        "temporary file left behind"
+    );
 }

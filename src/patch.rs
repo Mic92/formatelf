@@ -30,6 +30,9 @@ pub fn patch_data(
         apply(&mut image, op, mods, &mut report)?;
     }
 
+    // Plan before creating the temp file, so an output out of proportion with
+    // its input is refused before anything is written.
+    let placement = layout::plan(&mut image, data, page_size, mods.debug, false)?;
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -37,7 +40,7 @@ pub fn patch_data(
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
     {
         let mut out = std::io::BufWriter::new(tmp.as_file_mut());
-        layout::finalize(&mut image, data, page_size, mods.debug, false, &mut out)?;
+        layout::write(&image, data, &placement, &mut out)?;
         std::io::Write::flush(&mut out).map_err(io)?;
     }
     if let Ok(meta) = std::fs::metadata(path) {

@@ -13,6 +13,20 @@ use crate::codec;
 use crate::error::{Error, Result};
 use crate::ir::{ElfImage, sht, usize_at};
 
+/// How the output relates to the input file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Placement {
+    /// Size of the output file.
+    pub total: u64,
+    /// Every original byte appears this much later in the output (0 unless
+    /// the whole file was shifted).
+    pub shift: u64,
+    /// Input bytes from this offset on (a trailing overlay) are not copied
+    /// where they were: they are written last, ending at `total`, so tools
+    /// that seek back from EOF keep finding them.
+    pub tail: Option<u64>,
+}
+
 /// A changed region placed at `at` in the output.
 struct Span<'a> {
     at: u64,
@@ -98,22 +112,40 @@ pub(crate) fn write_to(
     total: u64,
     out: &mut dyn Write,
 ) -> Result<()> {
-    write_to_shifted(image, original, 0, total, out)
+    write_placed(
+        image,
+        original,
+        &Placement {
+            total,
+            ..Placement::default()
+        },
+        out,
+    )
 }
 
-/// Like [`write_to`], but every original byte appears `shift` bytes later in
-/// the output, leaving `[0, shift)` for content the layout engine placed there.
-pub(crate) fn write_to_shifted(
+/// Stream the output described by `placement`: every original byte appears
+/// `shift` later, leaving `[0, shift)` for content the layout engine placed
+/// there, and the input's tail (if any) moves to the end of the file.
+pub(crate) fn write_placed(
     image: &ElfImage<'_>,
     original: &[u8],
-    shift: u64,
-    total: u64,
+    placement: &Placement,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let Placement { total, shift, tail } = *placement;
+    let orig_len = original.len() as u64;
+    let tail_len = tail.map_or(0, |t| orig_len.saturating_sub(t));
+    let tail_at = total.saturating_sub(tail_len);
+
     let mut spans = owned_spans(image, original, shift)?;
+    if let Some(t) = tail {
+        spans.push(Span {
+            at: tail_at,
+            bytes: Cow::Borrowed(&original[usize_at(t)..]),
+        });
+    }
     spans.sort_by_key(|s| s.at);
 
-    let orig_len = original.len() as u64;
     let io = |r: std::io::Result<()>| r.map_err(|e| Error::Serialize(e.to_string()));
     let zero_fill = |out: &mut dyn Write, mut len: u64| -> Result<()> {
         let zeros = [0u8; 4096];
@@ -125,12 +157,14 @@ pub(crate) fn write_to_shifted(
         Ok(())
     };
     // Emit `[at, at+len)` from the shifted original, zero-filling everything
-    // the input does not back (below `shift` and past its end).
+    // the input does not back (below `shift`, past its end, and where its tail
+    // used to be before moving to the end).
+    let backed = tail.unwrap_or(orig_len);
     let fill = |out: &mut dyn Write, at: u64, len: u64| -> Result<()> {
         let lead = shift.saturating_sub(at).min(len);
         zero_fill(out, lead)?;
-        let start = (at + lead).saturating_sub(shift).min(orig_len);
-        let avail = (orig_len - start).min(len - lead);
+        let start = (at + lead).saturating_sub(shift).min(backed);
+        let avail = (backed - start).min(len - lead);
         io(out.write_all(&original[usize_at(start)..usize_at(start + avail)]))?;
         zero_fill(out, len - lead - avail)
     };

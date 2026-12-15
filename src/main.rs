@@ -108,9 +108,11 @@ fn run(args: &cli::Args) -> error::Result<()> {
     Ok(())
 }
 
-/// Stream the patched image to a temp file beside `dest`, then atomically
-/// rename it into place: the input mmap stays valid (the target is never
-/// truncated under us) and a crash can never leave a half-written binary.
+/// Plan the relayout first, so an output out of proportion with its input is
+/// refused before any file is created; then stream the patched image to a temp
+/// file beside `dest` and atomically rename it into place: the input mmap stays
+/// valid (the target is never truncated under us) and a crash can never leave
+/// a half-written binary. A failed write drops the temp file unwritten.
 fn write_output(
     image: &mut formatelf::ir::ElfImage<'_>,
     data: &[u8],
@@ -122,21 +124,21 @@ fn write_output(
         path: dest.to_path_buf(),
         source,
     };
+    let placement = formatelf::layout::plan(
+        image,
+        data,
+        args.page_size,
+        args.debug,
+        args.no_clobber_old_sections,
+    )?;
     let dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
+        .unwrap_or_else(|| std::path::Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
     {
         let mut out = std::io::BufWriter::new(tmp.as_file_mut());
-        formatelf::layout::finalize(
-            image,
-            data,
-            args.page_size,
-            args.debug,
-            args.no_clobber_old_sections,
-            &mut out,
-        )?;
+        formatelf::layout::write(image, data, &placement, &mut out)?;
         std::io::Write::flush(&mut out).map_err(io)?;
     }
     // Carry over the source mode; the temp file is created 0600 otherwise.
