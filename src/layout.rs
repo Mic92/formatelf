@@ -87,10 +87,11 @@ fn load_span(p: &Phdr) -> Span {
     Span::new(p.vaddr, p.vaddr.saturating_add(p.memsz))
 }
 
-/// Whether `original` ends in non-zero bytes past everything its headers,
-/// sections and segments describe. Zero padding, such as the byte the append
-/// layout adds for readelf, does not count.
-fn has_overlay(original: &[u8]) -> Result<bool> {
+/// Where the overlay of `original` starts: non-zero bytes past everything its
+/// headers, sections and segments describe, found by seeking back from EOF
+/// (self-extracting archives, `bun build --compile` output). Zero padding,
+/// such as the byte the append layout adds for readelf, does not count.
+fn overlay_start(original: &[u8]) -> Result<Option<u64>> {
     let image = parser::parse(original)?;
     let pht_end = pht_span(&image).end;
     let sht_end = image
@@ -110,7 +111,9 @@ fn has_overlay(original: &[u8]) -> Result<bool> {
         .chain(segments)
         .fold(pht_end.max(sht_end), u64::max);
     let tail = usize::try_from(end).ok().and_then(|e| original.get(e..));
-    Ok(tail.is_some_and(|t| t.iter().any(|&b| b != 0)))
+    Ok(tail
+        .is_some_and(|t| t.iter().any(|&b| b != 0))
+        .then_some(end))
 }
 
 fn round_up(v: u64, align: u64) -> u64 {
@@ -312,7 +315,8 @@ pub fn plan(
         ));
     }
     // Checked on the file as read: ops may already have added headers.
-    let keep_tail = has_overlay(original)?;
+    let overlay = overlay_start(original)?;
+    let keep_tail = overlay.is_some();
     let bun = image.find_section(".bun").is_some();
     if keep_tail || bun || image.ehdr.e_type == ir::et::EXEC {
         // Work on a copy so an inapplicable header attempt (no room below the
@@ -331,10 +335,20 @@ pub fn plan(
             return Ok(placement);
         }
         if keep_tail {
-            eprintln!("formatelf: warning: no room to prepend; appending past the overlay");
+            eprintln!(
+                "formatelf: warning: no room below the image; inserting the new data before the overlay"
+            );
         }
     }
-    relayout_appended(image, original, &grown, page_size, !no_clobber, debug)
+    relayout_appended(
+        image,
+        original,
+        &grown,
+        page_size,
+        !no_clobber,
+        overlay,
+        debug,
+    )
 }
 /// Stream the image that [`plan`] laid out.
 ///
@@ -1230,13 +1244,16 @@ fn settle_table(
     Ok((table_vaddr, relocate, follows))
 }
 
-/// Append layout (see module doc).
+/// Append layout (see module doc). `overlay` is where a trailing overlay
+/// starts, if any: it is rewritten at the end of the output, after the new
+/// region and the section header table.
 fn relayout_appended(
     image: &mut ElfImage<'_>,
     original: &[u8],
     grown: &[usize],
     page_size: Option<u64>,
     reclaim: bool,
+    overlay: Option<u64>,
     debug: bool,
 ) -> Result<serialize::Placement> {
     let sec_align = codec::dyn_size(image.enc.class) as u64;
@@ -1285,10 +1302,10 @@ fn relayout_appended(
         eprintln!("formatelf:   {names:?}");
     }
 
-    let content_end = if prior.is_some() {
-        kept_end(image, &relocate, &follows)
-    } else {
-        orig_len
+    let content_end = match (prior.is_some(), overlay) {
+        (true, _) => kept_end(image, &relocate, &follows),
+        (false, Some(o)) => o,
+        (false, None) => orig_len,
     };
     // The new LOAD is aligned like the widest sane existing one (at least the
     // page), so every LOAD keeps one alignment, as the reference's output does.
@@ -1317,10 +1334,14 @@ fn relayout_appended(
         .unwrap_or(0);
     let vaddr = round_up(top, align);
     image.ehdr.shoff = round_up(start.saturating_add(region.len), sec_align);
-    let total = image
+    let sht_end = image
         .ehdr
         .shoff
         .saturating_add(image.shdrs.len() as u64 * shdr_size);
+    let total = match overlay {
+        Some(o) => sht_end + orig_len.saturating_sub(o),
+        None => sht_end,
+    };
 
     let (moves, new_phdrs) = region.emit(image, start, vaddr, align)?;
     sync_segments(image, &relocate, &follows, None, new_phdrs.len());
@@ -1334,7 +1355,7 @@ fn relayout_appended(
     Ok(serialize::Placement {
         total,
         shift: 0,
-        tail: None,
+        tail: overlay,
     })
 }
 
