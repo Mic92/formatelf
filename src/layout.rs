@@ -12,15 +12,18 @@
 //!   into that space instead of costing a page each time. Nothing is ever mapped
 //!   above the image (bun templates and overlays need that) and every fixed
 //!   address is kept (executables need that).
-//! * **Append layout** — other `ET_DYN` files. The program header table stays
-//!   where it is and grows in place behind the ELF header, where binutils
-//!   expects it; the moved sections go into a fresh `PT_LOAD` past the end of
-//!   the file at a virtual address chosen independently, right above the last
-//!   existing segment. The output's size therefore tracks how much data was
-//!   added, never how far apart the input's segments are.
+//! * **Append layout** — other `ET_DYN` files. The program header table grows
+//!   where the linker put it when the room behind it can be made, and otherwise
+//!   moves right behind the ELF header, where binutils expects it; the moved
+//!   sections go into a fresh `PT_LOAD` past the end of the file at a virtual
+//!   address chosen independently, right above the last existing segment. The
+//!   output's size therefore tracks how much data was added, never how far
+//!   apart the input's segments are. A trailing overlay is rewritten last so
+//!   tools that seek back from EOF keep finding it.
 //!
-//! Both layouts write the section header table last, ending exactly at EOF (an
-//! overlay excepted: it stays last and the table goes into the header LOAD).
+//! Both layouts write the section header table last, ending exactly at EOF
+//! (an overlay excepted: it stays last and the table goes right before it, or
+//! into the header LOAD).
 //!
 //! Which sections move: those that grew or are new; everything an earlier run
 //! of this engine parked in an appended region (re-patching then reuses that
@@ -1165,11 +1168,7 @@ fn choose_table_spot(
         spots.push(ehsize(image));
     }
     if debug {
-        let names: Vec<&str> = base
-            .iter()
-            .map(|&i| image.section_name(i).unwrap_or("?"))
-            .collect();
-        eprintln!("formatelf: table spot {spots:?}; grew {names:?}");
+        eprintln!("formatelf: table spot {spots:?}");
     }
     let mut chosen = None;
     let mut fallback = None;
@@ -1188,6 +1187,30 @@ fn choose_table_spot(
     chosen
         .or(fallback)
         .ok_or_else(|| Error::Unsupported("program header table is not inside any PT_LOAD".into()))
+}
+
+/// Names of `idxs`' sections, for the debug log.
+fn section_names<'i>(image: &'i ElfImage<'_>, idxs: &[usize]) -> Vec<&'i str> {
+    idxs.iter()
+        .map(|&i| image.section_name(i).unwrap_or("?"))
+        .collect()
+}
+
+/// Alignment the appended LOAD promises: the widest existing one, provided it
+/// is a power of two up to [`MAX_ALIGN`], and at least the page — so every
+/// LOAD keeps one alignment, as the reference's output does.
+fn region_align(image: &ElfImage<'_>, page: u64) -> u64 {
+    image
+        .phdrs
+        .iter()
+        .filter(|p| p.p_type == ir::pt::LOAD)
+        .fold(page, |a, p| {
+            if p.align.is_power_of_two() && p.align <= MAX_ALIGN {
+                a.max(p.align)
+            } else {
+                a
+            }
+        })
 }
 
 /// Refuse an output out of proportion with its input (see [`within_budget`]).
@@ -1266,6 +1289,20 @@ fn relayout_appended(
     remove_loads(image, prior.as_ref());
     let base = base_set(image, grown, region_start);
     drop_emptied_loads(image, &base);
+    if debug {
+        eprintln!("formatelf: grew {:?}", section_names(image, grown));
+        if let Some(start) = region_start {
+            let reclaimed: Vec<usize> = base
+                .iter()
+                .copied()
+                .filter(|i| !grown.contains(i))
+                .collect();
+            eprintln!(
+                "formatelf: reclaiming the region at {start:#x}: {:?}",
+                section_names(image, &reclaimed)
+            );
+        }
+    }
     let new_loads = if base.is_empty() {
         0
     } else if base
@@ -1291,15 +1328,11 @@ fn relayout_appended(
         });
     }
     if debug {
-        let names: Vec<&str> = relocate
-            .iter()
-            .map(|&i| image.section_name(i).unwrap_or("?"))
-            .collect();
         eprintln!(
             "formatelf: appending {} section(s) past the file end",
             relocate.len()
         );
-        eprintln!("formatelf:   {names:?}");
+        eprintln!("formatelf:   {:?}", section_names(image, &relocate));
     }
 
     let content_end = match (prior.is_some(), overlay) {
@@ -1307,19 +1340,7 @@ fn relayout_appended(
         (false, Some(o)) => o,
         (false, None) => orig_len,
     };
-    // The new LOAD is aligned like the widest sane existing one (at least the
-    // page), so every LOAD keeps one alignment, as the reference's output does.
-    let align = image
-        .phdrs
-        .iter()
-        .filter(|p| p.p_type == ir::pt::LOAD)
-        .fold(page, |a, p| {
-            if p.align.is_power_of_two() && p.align <= MAX_ALIGN {
-                a.max(p.align)
-            } else {
-                a
-            }
-        });
+    let align = region_align(image, page);
     let start = round_up(content_end, align);
     if debug {
         eprintln!("formatelf: new region at {start:#x} (content ends at {content_end:#x})");
