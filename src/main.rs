@@ -13,8 +13,7 @@ fn main() -> ExitCode {
     let prog = raw
         .first()
         .and_then(|a| std::path::Path::new(a).file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or(String::default(), |n| n.to_string_lossy().into_owned());
     if prog.starts_with("auto-") {
         return match formatelf::autoformatelf::parse_args(raw)
             .and_then(|c| formatelf::autoformatelf::run(&c))
