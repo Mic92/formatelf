@@ -45,6 +45,13 @@ const SPECS: &[(&str, &str, &str, &[&str])] = &[
         "x86_64-linux-gnu",
         "sample.c",
         &["-no-pie", "-fno-pie", "-Wl,-rpath,/opt/custom/lib"],
+    ), // PIE with a 256 MiB .bss: a relayout's size must not follow the virtual
+    // span between segments.
+    (
+        "exe-bigbss-le",
+        "x86_64-linux-gnu",
+        "sample_bigbss.c",
+        &["-fPIE", "-pie", "-Wl,-rpath,/opt/custom/lib"],
     ),
     // Shared object carrying a DT_SONAME.
     (

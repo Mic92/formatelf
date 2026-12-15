@@ -1,31 +1,38 @@
 //! Assign on-disk offsets after ops change section sizes, then hand off to the
-//! serializer. Mirrors patchelf's `rewriteSectionsLibrary` with the program
-//! header table relocated to the end of the file: grown sections, a fresh copy
-//! of the (extended) PHT, and the SHT are appended in a new `PT_LOAD` segment.
+//! serializer.
 //!
-//! This works for both `ET_DYN` and `ET_EXEC`: the relocated sections are reached
-//! through DT_* tags and PT_* segments (which we fix up), not absolute code
-//! references, so placing them at a fresh high virtual address is safe.
-//! patchelf uses a separate shifting strategy for `ET_EXEC` only to keep the PHT
-//! at the start for very old kernels; we relocate it like the library path.
+//! Two placements, picked in [`finalize`]:
 //!
-//! Binaries carrying a `.bun` section get a prepend layout instead. bun reuses
-//! the patched binary as the template for `bun build --compile` output and
-//! assumes the writable segment holding `.bun` is both the highest mapping and
-//! the last loaded content in the file (everything after it is moved as an
-//! opaque tail). Appending a `PT_LOAD` breaks both assumptions. The new region
-//! therefore goes in front: the whole original file is shifted up and the
-//! fresh PHT plus relocated sections land in a new low-vaddr segment before
-//! the original image.
+//! * **Header layout** — `ET_EXEC` files, and any file with a trailing overlay
+//!   or a `.bun` section. The whole file moves up by whole pages and a new
+//!   loadable segment, the *header LOAD*, is mapped just below the image at
+//!   file offset 0. It holds the ELF header, the (grown) program header table
+//!   and every section that had to move. The original first `PT_LOAD` is cut
+//!   back to its first surviving byte, so on later runs the header LOAD can grow
+//!   into that space instead of costing a page each time. Nothing is ever mapped
+//!   above the image (bun templates and overlays need that) and every fixed
+//!   address is kept (executables need that).
+//! * **Append layout** — other `ET_DYN` files. The program header table stays
+//!   where it is and grows in place behind the ELF header, where binutils
+//!   expects it; the moved sections go into a fresh `PT_LOAD` past the end of
+//!   the file at a virtual address chosen independently, right above the last
+//!   existing segment. The output's size therefore tracks how much data was
+//!   added, never how far apart the input's segments are.
 //!
-//! Files with an overlay (bytes past everything the ELF describes, e.g.
-//! `bun build --compile` output or self-extracting archives) are prepended too
-//! and keep their last bytes in place, since such payloads are found by seeking
-//! back from EOF.
+//! Both layouts write the section header table last, ending exactly at EOF (an
+//! overlay excepted: it stays last and the table goes into the header LOAD).
+//!
+//! Which sections move: those that grew or are new; everything an earlier run
+//! of this engine parked in an appended region (re-patching then reuses that
+//! space instead of stacking another region); and the leading sections of the
+//! first `PT_LOAD` up to the last one of them that moves anyway. That prefix is
+//! what lets the program header table grow in place (append layout) and the
+//! header LOAD extend into the vacated bytes (header layout). The reference
+//! patchelf moves the same set.
 
 use crate::codec;
 use crate::error::{Error, Result};
-use crate::ir::{Class, ElfImage, Phdr, dt, et, pf, pt, shf, sht};
+use crate::ir::{self, ElfImage, Phdr, Shdr, pf, shf, sht};
 use crate::parser;
 use crate::serialize;
 use crate::verify;
@@ -38,12 +45,53 @@ struct MovedSection {
     new_addr: u64,
 }
 
+/// A byte range in the file, or equivalently an address range.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    start: u64,
+    end: u64,
+}
+
+impl Span {
+    fn new(start: u64, end: u64) -> Self {
+        Self { start, end }
+    }
+
+    /// Whether `addr` lies in `[start, end)`.
+    fn holds(self, addr: u64) -> bool {
+        addr >= self.start && addr < self.end
+    }
+
+    fn contains(self, other: Span) -> bool {
+        other.start >= self.start && other.end <= self.end
+    }
+
+    fn overlaps(self, other: Span) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+/// File range of a section's contents; `None` for `SHT_NOBITS` or empty ones.
+fn file_span(s: &Shdr) -> Option<Span> {
+    (s.sh_type != sht::NOBITS && s.size != 0).then(|| Span::new(s.offset, s.offset + s.size))
+}
+
+/// File range of a segment's data; `None` when it carries none.
+fn seg_span(p: &Phdr) -> Option<Span> {
+    (p.filesz != 0).then(|| Span::new(p.offset, p.offset + p.filesz))
+}
+
+/// Address range of a `PT_LOAD`, file-backed part and BSS alike.
+fn load_span(p: &Phdr) -> Span {
+    Span::new(p.vaddr, p.vaddr.saturating_add(p.memsz))
+}
+
 /// Whether `original` ends in non-zero bytes past everything its headers,
 /// sections and segments describe. Zero padding, such as the byte the append
 /// layout adds for readelf, does not count.
 fn has_overlay(original: &[u8]) -> Result<bool> {
     let image = parser::parse(original)?;
-    let pht_end = image.ehdr.phoff + image.phdrs.len() as u64 * u64::from(image.ehdr.phentsize);
+    let pht_end = pht_span(&image).end;
     let sht_end = image.ehdr.shoff + image.shdrs.len() as u64 * u64::from(image.ehdr.shentsize);
     let sections = image
         .shdrs
@@ -107,6 +155,73 @@ fn grown_sections(image: &ElfImage<'_>) -> Vec<usize> {
         .collect()
 }
 
+fn ehsize(image: &ElfImage<'_>) -> u64 {
+    u64::from(image.ehdr.ehsize)
+}
+
+fn pht_len(image: &ElfImage<'_>) -> u64 {
+    image.phdrs.len() as u64 * u64::from(image.ehdr.phentsize)
+}
+
+fn pht_span(image: &ElfImage<'_>) -> Span {
+    Span::new(image.ehdr.phoff, image.ehdr.phoff + pht_len(image))
+}
+
+fn load_indices(image: &ElfImage<'_>) -> Vec<usize> {
+    image
+        .phdrs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.p_type == ir::pt::LOAD)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The `PT_LOAD` whose file range holds `off`.
+fn load_at(image: &ElfImage<'_>, off: u64) -> Option<usize> {
+    image
+        .phdrs
+        .iter()
+        .position(|p| p.p_type == ir::pt::LOAD && off >= p.offset && off < p.offset + p.filesz)
+}
+
+/// The lowest `PT_LOAD` in memory (ties broken by file offset).
+fn first_load(image: &ElfImage<'_>) -> Option<usize> {
+    image
+        .phdrs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.p_type == ir::pt::LOAD)
+        .min_by_key(|(_, p)| (p.vaddr, p.offset))
+        .map(|(i, _)| i)
+}
+
+fn page_size_for(image: &ElfImage<'_>, forced: Option<u64>) -> u64 {
+    forced.unwrap_or_else(|| ir::page_size(image.ehdr.machine))
+}
+
+/// Whether the program header table, at its current size, sits inside a
+/// `PT_LOAD` and clear of every other byte described by the file.
+fn pht_fits_in_place(image: &ElfImage<'_>) -> bool {
+    let t = pht_span(image);
+    let covered = image
+        .phdrs
+        .iter()
+        .any(|p| p.p_type == ir::pt::LOAD && t.start >= p.offset && t.end <= p.offset + p.filesz);
+    covered
+        && image.shdrs.iter().filter_map(file_span).all(|s| {
+            // A section enclosing the table (e.g. a `.pht` the linker placed
+            // it in) is its container, not an occupant.
+            s.contains(t) || !s.overlaps(t)
+        })
+        && image
+            .phdrs
+            .iter()
+            .filter(|p| p.p_type != ir::pt::PHDR)
+            .filter_map(seg_span)
+            .all(|s| !s.overlaps(t))
+}
+
 /// # Errors
 /// Returns an error for an ELF type that cannot be relaid out, or propagates a
 /// verification or serialization failure.
@@ -120,10 +235,10 @@ pub fn finalize(
 ) -> Result<()> {
     let grown = grown_sections(image);
     // A pushed program header (e.g. a new PT_GNU_STACK) does not grow any
-    // section but still needs the PHT relocated to make room.
+    // section but still needs room for the table.
     let orig_phnum = codec::read_ehdr(original)?.2 as usize;
     let phdrs_grew = image.phdrs.len() > orig_phnum;
-    if grown.is_empty() && !phdrs_grew {
+    if grown.is_empty() && (!phdrs_grew || pht_fits_in_place(image)) {
         if debug {
             eprintln!("formatelf: no section grew; rewriting in place");
         }
@@ -131,6 +246,11 @@ pub fn finalize(
         // DT_MIPS_RLD_MAP_REL offset can change without any section moving.
         fixup_mips_rld_map_rel(image);
         sync_dynamic(image)?;
+        if phdrs_grew {
+            let vaddr = load_at(image, image.ehdr.phoff)
+                .map(|i| image.phdrs[i].vaddr + (image.ehdr.phoff - image.phdrs[i].offset));
+            sync_phdr_segment(image, vaddr, 0);
+        }
         let total = original.len() as u64;
         verify::run(image, total)?;
         return serialize::write_to(image, original, total, out);
@@ -138,24 +258,25 @@ pub fn finalize(
     if debug {
         eprintln!("formatelf: {} section(s) grew; relaying out", grown.len());
     }
-    let reclaim = !no_clobber;
-    if image.ehdr.e_type != et::DYN && image.ehdr.e_type != et::EXEC {
+    if image.ehdr.e_type != ir::et::DYN && image.ehdr.e_type != ir::et::EXEC {
         return Err(Error::Unsupported(
             "unsupported ELF type for relayout".into(),
         ));
     }
     // Checked on the file as read: ops may already have added headers.
     let keep_tail = has_overlay(original)?;
-    if keep_tail || image.find_section(".bun").is_some() {
-        // Work on a copy so an inapplicable prepend attempt (no room below the
+    let bun = image.find_section(".bun").is_some();
+    if keep_tail || bun || image.ehdr.e_type == ir::et::EXEC {
+        // Work on a copy so an inapplicable header attempt (no room below the
         // image base) leaves the append fallback with a pristine image.
-        let mut prepended = image.clone();
-        if relayout_shift(
-            &mut prepended,
+        let mut shifted = image.clone();
+        if relayout_shifted(
+            &mut shifted,
             original,
             &grown,
             page_size,
             keep_tail,
+            !no_clobber,
             debug,
             out,
         )? {
@@ -165,81 +286,379 @@ pub fn finalize(
             eprintln!("formatelf: warning: no room to prepend; appending past the overlay");
         }
     }
-    relayout(image, original, &grown, page_size, reclaim, out)
+    relayout_appended(image, original, &grown, page_size, !no_clobber, debug, out)
 }
 
-fn page_size_for(image: &ElfImage<'_>, forced: Option<u64>) -> u64 {
-    // Per-arch minimum page sizes, mirroring patchelf/gold.
-    const EM_PPC: u16 = 20;
-    const EM_PPC64: u16 = 21;
-    const EM_AARCH64: u16 = 183;
-    const EM_MIPS: u16 = 8;
-    if let Some(p) = forced {
-        return p;
-    }
-    match image.ehdr.machine {
-        EM_PPC | EM_PPC64 | EM_AARCH64 | EM_MIPS => 0x10000,
-        _ => 0x1000,
-    }
+/// An appended region an earlier run created, to be reused rather than added to.
+struct PriorRegion {
+    loads: Vec<usize>,
+    start: u64,
 }
 
-/// Pick the sections to lay out fresh. When reclaiming, drop a region a prior
-/// relayout appended (it starts at the relocated PHT, offset == phoff) and
-/// return its start so its contents are placed anew alongside the grown
-/// sections, reusing the space instead of stacking a new region.
-fn relocation_set(
-    image: &mut ElfImage<'_>,
-    grown: &[usize],
-    reclaim: bool,
-) -> (Option<u64>, Vec<usize>) {
-    let prior = reclaim
-        .then(|| {
-            image
-                .phdrs
-                .iter()
-                .position(|p| p.p_type == pt::LOAD && p.offset == image.ehdr.phoff)
-        })
-        .flatten();
-    let region_start = prior.map(|i| image.phdrs[i].offset);
-    if let Some(i) = prior {
-        image.phdrs.remove(i);
-        // ... and the executable PT_LOAD covering a prior entry stub, if any.
-        if let Some(x) = stub_load(image) {
-            image.phdrs.remove(x);
+/// The region an earlier relayout appended, when `reclaim` is set and the file
+/// carries one. Recognized by its `PT_LOAD`: either the previous engine's
+/// region, which started exactly at the relocated program header table, or a
+/// trailing run of LOADs that nothing else maps into and that holds only data
+/// this run is free to move again.
+fn prior_region(image: &ElfImage<'_>, reclaim: bool) -> Option<PriorRegion> {
+    if !reclaim {
+        return None;
+    }
+    let loads = load_indices(image);
+    let table = pht_span(image);
+    if table.start != ehsize(image)
+        && let Some(i) = loads
+            .iter()
+            .copied()
+            .find(|&i| image.phdrs[i].offset == table.start)
+    {
+        return Some(PriorRegion {
+            loads: vec![i],
+            start: image.phdrs[i].offset,
+        });
+    }
+
+    let mut rest = loads;
+    let mut group = Vec::new();
+    while let Some(i) = rest.pop() {
+        let p = &image.phdrs[i];
+        let file_end = rest
+            .iter()
+            .map(|&j| image.phdrs[j].offset + image.phdrs[j].filesz)
+            .max()
+            .unwrap_or(0);
+        let mem_top = rest
+            .iter()
+            .map(|&j| image.phdrs[j].vaddr.saturating_add(image.phdrs[j].memsz))
+            .max()
+            .unwrap_or(0);
+        // Our regions carry no BSS and sit past everything else, in the file
+        // and in memory.
+        if p.offset < file_end || p.vaddr < mem_top || p.filesz != p.memsz {
+            break;
+        }
+        let range = load_span(p);
+        let inside: Vec<usize> = (0..image.shdrs.len())
+            .filter(|&k| {
+                let s = &image.shdrs[k];
+                s.flags & shf::ALLOC != 0 && s.sh_type != sht::NOBITS && range.holds(s.addr)
+            })
+            .collect();
+        // Every alloc section must be described consistently by address and
+        // offset (in this LOAD or outside it on both counts), and a region
+        // holding BSS is not one of ours.
+        let file_range = Span::new(p.offset, p.offset + p.filesz);
+        let stray = (0..image.shdrs.len()).any(|k| {
+            let s = &image.shdrs[k];
+            s.flags & shf::ALLOC != 0
+                && if s.sh_type == sht::NOBITS {
+                    range.holds(s.addr)
+                } else {
+                    range.holds(s.addr) != file_range.holds(s.offset)
+                }
+        });
+        let ranges: Vec<Span> = inside
+            .iter()
+            .filter(|&&k| image.shdrs[k].addr != 0)
+            .map(|&k| {
+                Span::new(
+                    image.shdrs[k].addr,
+                    image.shdrs[k].addr + image.shdrs[k].size,
+                )
+            })
+            .collect();
+        // A segment in the range must be the face of a section in it (it
+        // follows that section out), never data the section list misses.
+        let orphan = image.phdrs.iter().enumerate().any(|(pi, q)| {
+            pi != i
+                && q.p_type != ir::pt::LOAD
+                && q.filesz != 0
+                && range.holds(q.vaddr)
+                && !inside
+                    .iter()
+                    .any(|&k| Span::new(q.vaddr, q.vaddr + q.filesz).holds(image.shdrs[k].addr))
+        });
+        if inside.is_empty() || stray || orphan || has_address_refs(image, &ranges) {
+            break;
+        }
+        group.push(i);
+    }
+    let start = group.iter().map(|&i| image.phdrs[i].offset).min()?;
+    Some(PriorRegion {
+        loads: group,
+        start,
+    })
+}
+
+fn remove_loads(image: &mut ElfImage<'_>, prior: Option<&PriorRegion>) {
+    if let Some(p) = prior {
+        // Highest index first, so the others keep theirs.
+        let mut idx = p.loads.clone();
+        idx.sort_unstable();
+        for &i in idx.iter().rev() {
+            image.phdrs.remove(i);
         }
     }
-    // Iterating in index order yields a sorted, duplicate-free list directly.
-    let relocate = (0..image.shdrs.len())
+}
+
+/// Sections that must be laid out fresh regardless of placement: the grown
+/// ones plus whatever lives at or past `start` (a reclaimed region).
+fn base_set(image: &ElfImage<'_>, grown: &[usize], start: Option<u64>) -> Vec<usize> {
+    (0..image.shdrs.len())
         .filter(|&i| {
             let s = &image.shdrs[i];
             s.sh_type != sht::NOBITS
                 && !image.section_data[i].is_empty()
-                && (grown.contains(&i) || region_start.is_some_and(|r| s.offset >= r))
+                && (grown.contains(&i) || start.is_some_and(|r| s.offset >= r))
+        })
+        .collect()
+}
+
+/// Drop the `PT_LOAD`s of a reclaimed region once nothing that stays lives in
+/// them (the one holding the program header table always stays).
+fn drop_emptied_loads(image: &mut ElfImage<'_>, base: &[usize]) {
+    let keep = load_at(image, image.ehdr.phoff).or_else(|| first_load(image));
+    let mut i = 0;
+    while i < image.phdrs.len() {
+        let range = load_span(&image.phdrs[i]);
+        let is_load = image.phdrs[i].p_type == ir::pt::LOAD;
+        let holds_moved = base.iter().any(|&k| range.holds(image.shdrs[k].addr));
+        let holds_kept = (0..image.shdrs.len()).any(|k| {
+            let s = &image.shdrs[k];
+            !base.contains(&k) && s.flags & shf::ALLOC != 0 && range.holds(s.addr)
+        }) || image.phdrs.iter().enumerate().any(|(pi, q)| {
+            pi != i
+                && q.p_type != ir::pt::LOAD
+                && q.filesz != 0
+                && range.holds(q.vaddr)
+                && matches!(segment_follow(image, pi, base), Follow::Kept)
+        });
+        if is_load && Some(i) != keep && holds_moved && !holds_kept {
+            image.phdrs.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Decide which sections are laid out fresh. Besides `base`, the alloc sections
+/// of `anchor` that sit below `cut` move too: the layout re-trims that LOAD up
+/// to `cut` (header layout) or grows the program header table into that range
+/// (append layout), so nothing may stay there. A section that encloses the
+/// whole grown table (`table`) is the table's own container and stays.
+/// Executable sections never move this way, nor do sections that relocations
+/// or symbols point into: both are reached through absolute addresses.
+fn relocation_set(
+    image: &ElfImage<'_>,
+    base: &[usize],
+    region_start: Option<u64>,
+    anchor: Option<usize>,
+    cut: Option<u64>,
+    table: Option<Span>,
+) -> Vec<usize> {
+    (0..image.shdrs.len())
+        .filter(|&i| {
+            let s = &image.shdrs[i];
+            if s.sh_type == sht::NOBITS || image.section_data[i].is_empty() {
+                return false;
+            }
+            if base.contains(&i) || region_start.is_some_and(|r| s.offset >= r) {
+                return true;
+            }
+            match (anchor, cut) {
+                (Some(a), Some(cut)) => {
+                    let f = &image.phdrs[a];
+                    let span = Span::new(s.addr, s.addr + s.size);
+                    s.flags & shf::ALLOC != 0
+                        && s.flags & shf::EXECINSTR == 0
+                        && s.addr >= f.vaddr
+                        && s.addr < cut
+                        && !table.is_some_and(|t| span.contains(t))
+                        && !has_address_refs(image, &[span])
+                }
+                _ => false,
+            }
+        })
+        .collect()
+}
+
+/// Note sections (`SHT_NOTE`, `SHF_ALLOC`) whose address lies in `range`, in
+/// address order.
+fn notes_in(image: &ElfImage<'_>, range: Span) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..image.shdrs.len())
+        .filter(|&i| {
+            let s = &image.shdrs[i];
+            s.sh_type == ir::sht::NOTE
+                && s.flags & shf::ALLOC != 0
+                && range.holds(s.addr)
+                && s.size != 0
         })
         .collect();
-    (region_start, relocate)
+    v.sort_by_key(|&i| image.shdrs[i].addr);
+    v
 }
 
-/// The `PT_LOAD` a prior run added for the entry stub section: executable and
-/// starting exactly at that section.
-fn stub_load(image: &ElfImage<'_>) -> Option<usize> {
-    let s = &image.shdrs[image.find_section(crate::stub::SECTION)?];
-    image.phdrs.iter().position(|p| {
-        p.p_type == pt::LOAD && p.flags & pf::X != 0 && p.offset == s.offset && p.vaddr == s.addr
-    })
+/// What a non-load segment describes once the `relocate`d sections have moved.
+#[derive(Clone, Copy, Debug)]
+enum Follow {
+    /// It frames bytes that stay (or carries none).
+    Kept,
+    /// It framed exactly part of one relocated section: follow that section.
+    Section(usize),
+    /// A note segment whose note sections all moved: span them where they are now.
+    Notes { first: usize, last: usize },
+    /// A note segment over both moved and retained notes: it keeps the moved
+    /// ones and a new segment is added for the rest.
+    Split {
+        first: usize,
+        last: usize,
+        first_kept: usize,
+        last_kept: usize,
+    },
 }
 
-/// The appended/prepended region: `head` bytes (ehdr/PHT/SHT as the caller
-/// needs) and the relocated sections, executable ones (the entry stub) last on
-/// their own page so no mapping is W+X. Offsets are region-relative.
+fn segment_follow(image: &ElfImage<'_>, pi: usize, relocate: &[usize]) -> Follow {
+    let p = &image.phdrs[pi];
+    let Some(span) = seg_span(p) else {
+        return Follow::Kept;
+    };
+    if p.p_type == ir::pt::NOTE {
+        let inner = notes_in(image, Span::new(p.vaddr, p.vaddr + p.filesz));
+        if !inner.is_empty() {
+            let (moved, kept): (Vec<usize>, Vec<usize>) =
+                inner.iter().partition(|&&i| relocate.contains(&i));
+            return match (moved.first(), kept.first()) {
+                (Some(&first), None) => Follow::Notes {
+                    first,
+                    last: *moved.last().unwrap(),
+                },
+                (Some(&first), Some(&first_kept)) => Follow::Split {
+                    first,
+                    last: *moved.last().unwrap(),
+                    first_kept,
+                    last_kept: *kept.last().unwrap(),
+                },
+                (None, _) => Follow::Kept,
+            };
+        }
+    }
+    let followed = relocate
+        .iter()
+        .copied()
+        .find(|&i| file_span(&image.shdrs[i]).is_some_and(|s| s.contains(span)));
+    match followed {
+        Some(i) => Follow::Section(i),
+        None => Follow::Kept,
+    }
+}
+
+fn follow_table(image: &ElfImage<'_>, relocate: &[usize]) -> Vec<Follow> {
+    (0..image.phdrs.len())
+        .map(|pi| segment_follow(image, pi, relocate))
+        .collect()
+}
+
+fn count_note_splits(image: &ElfImage<'_>, relocate: &[usize]) -> usize {
+    follow_table(image, relocate)
+        .iter()
+        .filter(|f| matches!(f, Follow::Split { .. }))
+        .count()
+}
+
+/// Lowest address of a byte of `f` that survives the relayout: a retained alloc
+/// section, a segment that stays put, or the entry point. `None` when nothing
+/// of `f` remains.
+fn first_kept_addr(
+    image: &ElfImage<'_>,
+    f: usize,
+    relocate: &[usize],
+    follows: &[Follow],
+) -> Option<u64> {
+    let range = load_span(&image.phdrs[f]);
+    let mut min = None::<u64>;
+    let mut see = |a: u64| min = Some(min.map_or(a, |m: u64| m.min(a)));
+    for (i, s) in image.shdrs.iter().enumerate() {
+        if !relocate.contains(&i) && s.flags & shf::ALLOC != 0 && range.holds(s.addr) {
+            see(s.addr);
+        }
+    }
+    for (pi, p) in image.phdrs.iter().enumerate() {
+        // The program header table moves to the header LOAD; everything else
+        // that stays counts, even segments without a section behind them.
+        if pi != f
+            && !matches!(p.p_type, ir::pt::LOAD | ir::pt::PHDR)
+            && p.filesz != 0
+            && range.holds(p.vaddr)
+            && matches!(follows[pi], Follow::Kept)
+        {
+            see(p.vaddr);
+        }
+    }
+    if range.holds(image.ehdr.entry) {
+        see(image.ehdr.entry);
+    }
+    min
+}
+
+/// End of the last byte the file must keep: the program header table plus every
+/// retained section and the segments that stay put. Tables, regions and
+/// segments a relayout replaces are not counted, so they drop off the end of
+/// the output.
+fn kept_end(image: &ElfImage<'_>, relocate: &[usize], follows: &[Follow]) -> u64 {
+    let mut end = pht_span(image).end.max(ehsize(image));
+    for (i, s) in image.shdrs.iter().enumerate() {
+        if !relocate.contains(&i) && s.sh_type != sht::NOBITS {
+            end = end.max(s.offset + s.size);
+        }
+    }
+    for (pi, p) in image.phdrs.iter().enumerate() {
+        // LOADs stay (minus what the trim takes off them, which is at their
+        // start); other segments only when they do not follow a moved section.
+        // PT_PHDR is re-pointed at the table's new spot above.
+        if p.p_type == ir::pt::LOAD
+            || (p.p_type != ir::pt::PHDR && matches!(follows[pi], Follow::Kept))
+        {
+            end = end.max(p.offset + p.filesz);
+        }
+    }
+    end
+}
+
+/// File offset of the first byte that stays: the lowest offset among retained
+/// sections and the segments that stay put. `u64::MAX` when nothing is kept.
+fn kept_file_start(image: &ElfImage<'_>, relocate: &[usize], follows: &[Follow]) -> u64 {
+    let mut start = u64::MAX;
+    for (i, s) in image.shdrs.iter().enumerate() {
+        if !relocate.contains(&i) && s.sh_type != sht::NOBITS && s.size != 0 {
+            start = start.min(s.offset);
+        }
+    }
+    // LOADs are covered by their sections (and the first one is being replaced);
+    // the other segments carry data of their own.
+    for (pi, p) in image.phdrs.iter().enumerate() {
+        if p.filesz != 0
+            && matches!(follows[pi], Follow::Kept)
+            && !matches!(p.p_type, ir::pt::PHDR | ir::pt::LOAD)
+        {
+            start = start.min(p.offset);
+        }
+    }
+    start
+}
+
+/// The appended/prepended region: `head` bytes (ELF header, program header
+/// table and, for overlays, the section header table) and the relocated
+/// sections, executable ones (the entry stub) last on their own page so no
+/// mapping is W+X. Offsets are region-relative.
 struct Region {
     sections: Vec<usize>,
     offsets: Vec<u64>,
-    /// end of the data part == start of the exec page (== `len` without one)
+    /// End of the data part == start of the exec page (== `len` without one)
     data_len: u64,
     len: u64,
-    /// `PT_LOAD`s `emit` pushes: 1, or 2 with an exec part
+    /// 1, or 2 with an exec part
     loads: usize,
+    data_flags: u32,
 }
 
 impl Region {
@@ -256,6 +675,15 @@ impl Region {
         let loads = if exec.is_empty() { 1 } else { 2 };
         let (mut offsets, mut len) = region_layout(image, &sections, head(loads));
         let mut data_len = len;
+        let data_flags = pf::R
+            | if sections
+                .iter()
+                .any(|&i| image.shdrs[i].flags & shf::WRITE != 0)
+            {
+                pf::W
+            } else {
+                0
+            };
         if !exec.is_empty() {
             data_len = round_up(len, page);
             let (exec_offsets, exec_end) = region_layout(image, &exec, data_len);
@@ -269,40 +697,37 @@ impl Region {
             data_len,
             len,
             loads,
+            data_flags,
         }
     }
 
-    /// Place the sections at file offset `off` == address `vaddr` and push the
-    /// covering `PT_LOAD`s (data R+W sized `data_filesz`, then exec R+X).
+    /// Place the sections at file offset `off` == address `vaddr` and return the
+    /// covering `PT_LOAD`s (data sized `data_len`, then exec R+X), both with
+    /// `p_align`.
     fn emit(
         &self,
         image: &mut ElfImage<'_>,
         off: u64,
         vaddr: u64,
-        data_filesz: u64,
         align: u64,
-        page: u64,
-    ) -> Result<Vec<MovedSection>> {
+    ) -> Result<(Vec<MovedSection>, Vec<Phdr>)> {
         let moves = place_relocated(image, &self.sections, &self.offsets, off, vaddr)?;
-        image
-            .phdrs
-            .push(load(pf::R | pf::W, off, vaddr, data_filesz, align));
+        let mut phdrs = vec![load(self.data_flags, off, vaddr, self.data_len, align)];
         if self.loads == 2 {
+            // `data_len` is page-rounded so the exec page starts on its own.
             let x = self.data_len;
-            image
-                .phdrs
-                .push(load(pf::R | pf::X, off + x, vaddr + x, self.len - x, page));
+            phdrs.push(load(pf::R | pf::X, off + x, vaddr + x, self.len - x, align));
             if let Some(idx) = image.find_section(crate::stub::SECTION) {
                 image.ehdr.entry = image.shdrs[idx].addr + crate::stub::CODE_OFFSET;
             }
         }
-        Ok(moves)
+        Ok((moves, phdrs))
     }
 }
 
 fn load(flags: u32, offset: u64, vaddr: u64, size: u64, align: u64) -> Phdr {
     Phdr {
-        p_type: pt::LOAD,
+        p_type: ir::pt::LOAD,
         flags,
         offset,
         vaddr,
@@ -313,111 +738,440 @@ fn load(flags: u32, offset: u64, vaddr: u64, size: u64, align: u64) -> Phdr {
     }
 }
 
-/// Prepend layout (see module doc). Shifts every original
-/// byte up by a segment-aligned amount and places the new PHT and the
-/// relocated sections in a `PT_LOAD` mapped just below the original image.
-/// With `keep_tail` the SHT goes there too, so the file's last bytes stay last.
-/// Returns `Ok(false)` without touching `out` when the image has no room below
-/// its base address, so the caller can fall back to the append layout.
-fn relayout_shift(
+/// How far the header layout moves the file, and where the header LOAD lands:
+/// whole pages below the first LOAD's page. `None` when there is no room there
+/// (or only below `mmap_min_addr`, which the kernel refuses to map).
+fn plan_shift(
+    image: &ElfImage<'_>,
+    f: usize,
+    region: &Region,
+    first_kept: Option<u64>,
+    kept_start: u64,
+    page: u64,
+) -> Option<(u64, u64)> {
+    let first = &image.phdrs[f];
+    let base_vaddr = first.vaddr - first.vaddr % page;
+    // Pages of shift. The header LOAD may run up to the page holding the first
+    // surviving byte of the image (or of the next LOAD when nothing survives);
+    // it never shares a page with a differently-protected mapping.
+    let next_load = image
+        .phdrs
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| *i != f && p.p_type == ir::pt::LOAD)
+        .map(|(_, p)| p.vaddr)
+        .min();
+    let ceiling = first_kept.or(next_load).map(|a| a - a % page);
+    let into_image = ceiling.map_or(0, |c| c.saturating_sub(base_vaddr));
+    let for_data = region.data_len.saturating_sub(into_image).div_ceil(page);
+    // In the file, the header LOAD must stop before the first byte that stays
+    // (a stripped file has its segments packed right behind the header).
+    let for_file = region
+        .data_len
+        .saturating_sub(kept_start.min(u64::MAX - 1))
+        .div_ceil(page);
+    let for_exec = if region.loads == 2 {
+        region.len.div_ceil(page)
+    } else {
+        0
+    };
+    // A code-bearing first LOAD is never merged with the header LOAD (that
+    // would make it W+X), and the ELF header must be at the start of a file
+    // the header LOAD maps from offset 0.
+    let minimum = u64::from(first.flags & pf::X != 0 || first.offset != 0);
+    let shift = for_data.max(for_exec).max(for_file).max(minimum) * page;
+    // Room below the image, and above mmap_min_addr.
+    (base_vaddr >= shift && base_vaddr - shift >= 0x1_0000).then_some((shift, base_vaddr - shift))
+}
+
+/// Header layout (see module doc). Returns `Ok(false)` without touching `out`
+/// when there is no room below the image, so the caller can fall back to the
+/// append layout.
+#[allow(clippy::too_many_arguments)]
+fn relayout_shifted(
     image: &mut ElfImage<'_>,
     original: &[u8],
     grown: &[usize],
     page_size: Option<u64>,
     keep_tail: bool,
+    reclaim: bool,
     debug: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<bool> {
     let sec_align = codec::dyn_size(image.enc.class) as u64;
     let phdr_size = codec::phdr_size(image.enc.class) as u64;
     let shdr_size = codec::shdr_size(image.enc.class) as u64;
-    let ehdr_size = u64::from(image.ehdr.ehsize);
-
-    // Also re-place anything a prior append-relayout parked past the image, so
-    // repatching does not leave a stale high `PT_LOAD` behind.
-    let (_, relocate) = relocation_set(image, grown, true);
     let page = page_size_for(image, page_size);
+    let orig_len = original.len() as u64;
 
-    let mut align = page;
-    let mut base_vaddr = u64::MAX;
-    for p in image.phdrs.iter().filter(|p| p.p_type == pt::LOAD) {
-        align = align.max(p.align);
-        base_vaddr = base_vaddr.min(p.vaddr);
-    }
-    if base_vaddr == u64::MAX || base_vaddr % align != 0 {
+    let prior = prior_region(image, reclaim);
+    let region_start = prior.as_ref().map(|p| p.start);
+    remove_loads(image, prior.as_ref());
+    let base = base_set(image, grown, region_start);
+    drop_emptied_loads(image, &base);
+    let Some(f) = first_load(image) else {
         return Ok(false);
-    }
-
-    // The region holds ehdr + PHT (with entries for the new PT_LOADs) +
-    // relocated sections. Every original byte moves up by the region size.
-    let phnum = image.phdrs.len() as u64;
-    let pht_size = |n: usize| ehdr_size + (phnum + n as u64) * phdr_size;
-    // With `keep_tail` the SHT goes after the PHT, like in the append layout.
-    let sht_size = if keep_tail {
-        round_up(image.shdrs.len() as u64 * shdr_size, sec_align)
-    } else {
-        0
     };
-    let region = Region::plan(
-        image,
-        relocate,
-        |n| round_up(pht_size(n), sec_align) + sht_size,
-        page,
-    );
-    let shift = round_up(region.len, align);
-    if base_vaddr < shift {
-        // No address space below the image (e.g. a PIE loaded at 0).
+    let first = image.phdrs[f].clone();
+
+    // Everything of the first LOAD before its last moved section moves too:
+    // the LOAD is re-trimmed up to there.
+    let cut = base
+        .iter()
+        .filter(|&&i| load_span(&first).holds(image.shdrs[i].addr))
+        .map(|&i| image.shdrs[i].addr + image.shdrs[i].size)
+        .max();
+    let relocate = relocation_set(image, &base, region_start, Some(f), cut, None);
+    let splits = count_note_splits(image, &relocate);
+    let mut follows = follow_table(image, &relocate);
+    let first_kept = first_kept_addr(image, f, &relocate, &follows);
+    // In the file's current coordinates; the shift is added below.
+    let kept = kept_end(image, &relocate, &follows);
+    let kept_start = kept_file_start(image, &relocate, &follows);
+
+    // Region head: ELF header + program header table (+ section header table
+    // when the overlay must stay last). The first LOAD leaves the table when
+    // nothing of it survives.
+    let shnum = image.shdrs.len() as u64;
+    let head = |loads: usize| {
+        let kept_loads = image.phdrs.len() + loads + splits - usize::from(first_kept.is_none());
+        ehsize(image)
+            + kept_loads as u64 * phdr_size
+            + if keep_tail {
+                round_up(shnum * shdr_size, sec_align)
+            } else {
+                0
+            }
+    };
+    let region = Region::plan(image, relocate.clone(), head, page);
+
+    let Some((shift, header_vaddr)) = plan_shift(image, f, &region, first_kept, kept_start, page)
+    else {
         return Ok(false);
-    }
-    let region_vaddr = base_vaddr - shift;
+    };
     if debug {
-        eprintln!("formatelf: prepending {shift:#x} bytes");
+        eprintln!(
+            "formatelf: shifting the file by {shift:#x}; header LOAD at {header_vaddr:#x} \
+             (data {:#x}..{:#x}, first kept {first_kept:#x?}, kept file start {kept_start:#x})",
+            ehsize(image),
+            region.data_len
+        );
     }
 
-    let ldcache_phdr = ldcache_note_phdr(image);
-
-    // Every original byte lands `shift` later. Sections re-placed in the low
-    // region get their offsets there instead. Virtual addresses of everything
-    // outside the region are unchanged, so only file offsets move.
+    // Every original byte lands `shift` later; the table is written fresh
+    // behind the ELF header, in the header LOAD. The shift is a whole number of
+    // pages but not necessarily of every `p_align`, so each LOAD now promises
+    // only what it keeps: its alignment capped at the page size (as the
+    // reference's output does), which is also what binutils expects.
     for p in &mut image.phdrs {
         p.offset += shift;
+        if p.p_type == ir::pt::LOAD {
+            p.align = p.align.max(1).min(page);
+        }
     }
     for s in &mut image.shdrs {
         s.offset += shift;
     }
-    image.ehdr.phoff = ehdr_size;
+    image.ehdr.phoff = ehsize(image);
 
-    // bun templates need the SHT past the loaded image.
-    let total = if keep_tail {
-        image.ehdr.shoff = round_up(pht_size(region.loads), sec_align);
-        original.len() as u64 + shift
+    // The first LOAD keeps only its tail from the first surviving byte on.
+    if let Some(k) = first_kept {
+        let p = &mut image.phdrs[f];
+        let cut = k - p.vaddr;
+        p.offset += cut;
+        p.vaddr = k;
+        p.paddr = k;
+        p.filesz = p.filesz.saturating_sub(cut);
+        p.memsz -= cut;
     } else {
-        image.ehdr.shoff = round_up(original.len() as u64 + shift, sec_align);
-        image.ehdr.shoff + image.shdrs.len() as u64 * shdr_size
-    };
+        image.phdrs.remove(f);
+        follows.remove(f);
+    }
 
-    // The data load spans up to the exec page (or the whole shift without one).
-    let data_filesz = if region.loads == 1 {
-        shift
-    } else {
-        region.data_len
-    };
-    let moves = region.emit(image, 0, region_vaddr, data_filesz, align, page)?;
-    // Keep PT_LOAD entries sorted by vaddr: the new region precedes the image.
-    let first_load = image
+    let (moves, new_loads) = region.emit(image, 0, header_vaddr, page)?;
+    sync_segments(
+        image,
+        &relocate,
+        &follows,
+        Some(header_vaddr + ehsize(image)),
+        new_loads.len(),
+    );
+    // The header LOAD has the lowest address and the kernel walks LOADs in
+    // order to lay out BSS, so the new segments go ahead of every other LOAD.
+    let at = image
         .phdrs
         .iter()
-        .position(|p| p.p_type == pt::LOAD)
-        .unwrap_or(0);
-    image.phdrs[first_load..].rotate_right(region.loads);
+        .position(|p| p.p_type == ir::pt::LOAD)
+        .unwrap_or(image.phdrs.len());
+    image.phdrs.splice(at..at, new_loads);
 
-    sync_segments(image, ldcache_phdr, region_vaddr + image.ehdr.phoff);
+    // The section header table ends the file, unless an overlay must stay last:
+    // then it goes into the header LOAD, behind the program header table.
+    let total = if keep_tail {
+        image.ehdr.shoff = ehsize(image) + pht_len(image);
+        shift + orig_len
+    } else {
+        image.ehdr.shoff = shift + round_up(kept, sec_align);
+        image.ehdr.shoff + shnum * shdr_size
+    };
+
     fixup_dynamic_addrs(image, &moves);
     sync_dynamic(image)?;
 
-    verify::run(image, total)?;
+    verify::run_with_page(image, total, page)?;
     serialize::write_to_shifted(image, original, shift, total, out)?;
     Ok(true)
+}
+
+/// The append layout's decision on where the table grows and what moves for it.
+struct Plan {
+    phoff: u64,
+    pht_end: u64,
+    relocate: Vec<usize>,
+    follows: Vec<Follow>,
+}
+
+/// Lay out the table at `phoff` inside `anchor`, and the sections that move
+/// for it. `None` when no LOAD maps `phoff`.
+fn grow_table(
+    image: &ElfImage<'_>,
+    base: &[usize],
+    region_start: Option<u64>,
+    anchor: Option<usize>,
+    phoff: u64,
+    new_loads: usize,
+    debug: bool,
+) -> Option<Plan> {
+    let a = anchor?;
+    let phdr_size = codec::phdr_size(image.enc.class) as u64;
+    let f = &image.phdrs[a];
+    let start = f.vaddr.saturating_add(phoff.saturating_sub(f.offset));
+    // Fixed point: the table's new end decides which note segments split, and a
+    // split needs a table entry. Only the count is ratcheted up: a bigger table
+    // can only move more sections, and reserving an entry a split no longer
+    // needs is harmless.
+    let mut splits = 0usize;
+    let (mut relocate, mut pht_end);
+    loop {
+        let phnum = image.phdrs.len() + new_loads + splits;
+        pht_end = phoff + phnum as u64 * phdr_size;
+        let table = Span::new(start, start + phnum as u64 * phdr_size);
+        relocate = relocation_set(
+            image,
+            base,
+            region_start,
+            anchor,
+            Some(table.end),
+            Some(table),
+        );
+        if debug {
+            eprintln!("formatelf: table at {phoff:#x}..{pht_end:#x} moves {relocate:?}");
+        }
+        let n = count_note_splits(image, &relocate);
+        if n <= splits {
+            break;
+        }
+        splits = n;
+    }
+    let follows = follow_table(image, &relocate);
+    Some(Plan {
+        phoff,
+        pht_end,
+        relocate,
+        follows,
+    })
+}
+
+/// Whether everything in the way of the plan's grown table moves with it (or
+/// encloses it), and everything the plan moves may move. Sections or segments
+/// that would stay put make the spot unusable.
+fn table_clear(image: &ElfImage<'_>, plan: &Plan) -> bool {
+    let ranges: Vec<Span> = plan
+        .relocate
+        .iter()
+        .filter(|&&i| image.shdrs[i].addr != 0)
+        .map(|&i| {
+            Span::new(
+                image.shdrs[i].addr,
+                image.shdrs[i].addr + image.shdrs[i].size,
+            )
+        })
+        .collect();
+    if has_address_refs(image, &ranges) {
+        return false;
+    }
+    let table = Span::new(plan.phoff, plan.pht_end);
+    let sections_clear = image
+        .shdrs
+        .iter()
+        .enumerate()
+        .all(|(i, s)| match file_span(s) {
+            Some(span) => {
+                !span.overlaps(table) || span.contains(table) || plan.relocate.contains(&i)
+            }
+            None => true,
+        });
+    let segments_clear = image
+        .phdrs
+        .iter()
+        .enumerate()
+        .all(|(pi, p)| match seg_span(p) {
+            // The LOADs and PT_PHDR are the table's own mapping and record.
+            Some(span) => {
+                matches!(p.p_type, ir::pt::PHDR | ir::pt::LOAD)
+                    || !span.overlaps(table)
+                    || !matches!(plan.follows[pi], Follow::Kept)
+            }
+            None => true,
+        });
+    sections_clear && segments_clear
+}
+
+/// Pick where the program header table grows and what moves for it. The table
+/// stays in the LOAD that maps it: the kernel passes `AT_PHDR` = load bias +
+/// `e_phoff`, and the loader derives that bias from the first LOAD, so a table
+/// moved elsewhere would be looked up at a stale address. Its spot: where it
+/// is, or else right behind the ELF header, where binutils expects it. Either
+/// way it grows into room made by moving whatever lies in its way; the first
+/// spot where everything in the way may move wins.
+///
+/// # Errors
+/// Returns an error when no `PT_LOAD` maps the table at all.
+fn choose_table_spot(
+    image: &ElfImage<'_>,
+    base: &[usize],
+    region_start: Option<u64>,
+    new_loads: usize,
+    debug: bool,
+) -> Result<(Option<usize>, Plan)> {
+    let mut spots: Vec<u64> = vec![image.ehdr.phoff];
+    if image.ehdr.phoff != ehsize(image) {
+        spots.push(ehsize(image));
+    }
+    if debug {
+        let names: Vec<&str> = base
+            .iter()
+            .map(|&i| image.section_name(i).unwrap_or("?"))
+            .collect();
+        eprintln!("formatelf: table spot {spots:?}; grew {names:?}");
+    }
+    let mut chosen = None;
+    let mut fallback = None;
+    for &phoff in &spots {
+        let anchor = load_at(image, phoff);
+        let Some(plan) = grow_table(image, base, region_start, anchor, phoff, new_loads, debug)
+        else {
+            continue;
+        };
+        if table_clear(image, &plan) {
+            chosen = Some((anchor, plan));
+            break;
+        }
+        fallback = fallback.or(Some((anchor, plan)));
+    }
+    chosen
+        .or(fallback)
+        .ok_or_else(|| Error::Unsupported("program header table is not inside any PT_LOAD".into()))
+}
+
+/// Append layout (see module doc).
+fn relayout_appended(
+    image: &mut ElfImage<'_>,
+    original: &[u8],
+    grown: &[usize],
+    page_size: Option<u64>,
+    reclaim: bool,
+    debug: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    let sec_align = codec::dyn_size(image.enc.class) as u64;
+    let shdr_size = codec::shdr_size(image.enc.class) as u64;
+    let page = page_size_for(image, page_size);
+    let orig_len = original.len() as u64;
+
+    let prior = prior_region(image, reclaim);
+    let region_start = prior.as_ref().map(|p| p.start);
+    remove_loads(image, prior.as_ref());
+    let base = base_set(image, grown, region_start);
+    drop_emptied_loads(image, &base);
+    let new_loads = if base
+        .iter()
+        .any(|&i| image.shdrs[i].flags & shf::EXECINSTR != 0)
+    {
+        2
+    } else {
+        1
+    };
+
+    let (anchor, plan) = choose_table_spot(image, &base, region_start, new_loads, debug)?;
+    let Plan {
+        phoff,
+        pht_end,
+        relocate,
+        follows,
+    } = plan;
+    image.ehdr.phoff = phoff;
+    let table_vaddr = anchor.map(|a| {
+        let f = &image.phdrs[a];
+        f.vaddr + (phoff - f.offset)
+    });
+    // The table's LOAD must map the table in full.
+    if let Some(a) = anchor {
+        let p = &mut image.phdrs[a];
+        if pht_end > p.offset + p.filesz {
+            p.filesz = pht_end - p.offset;
+            p.memsz = p.memsz.max(p.filesz);
+        }
+    }
+    if debug {
+        let names: Vec<&str> = relocate
+            .iter()
+            .map(|&i| image.section_name(i).unwrap_or("?"))
+            .collect();
+        eprintln!(
+            "formatelf: appending {} section(s) past the file end",
+            relocate.len()
+        );
+        eprintln!("formatelf:   {names:?}");
+    }
+
+    let content_end = if prior.is_some() {
+        kept_end(image, &relocate, &follows)
+    } else {
+        orig_len
+    };
+    // The new LOAD is aligned like the widest existing one (at least the page),
+    // so every LOAD keeps one alignment, as the reference's output does.
+    let align = image
+        .phdrs
+        .iter()
+        .filter(|p| p.p_type == ir::pt::LOAD)
+        .fold(page, |a, p| a.max(p.align));
+    let start = round_up(content_end, align);
+    if debug {
+        eprintln!("formatelf: new region at {start:#x} (content ends at {content_end:#x})");
+    }
+    let region = Region::plan(image, relocate.clone(), |_| 0, page);
+    let top = image
+        .phdrs
+        .iter()
+        .filter(|p| p.p_type == ir::pt::LOAD)
+        .map(|p| p.vaddr.saturating_add(p.memsz))
+        .max()
+        .unwrap_or(0);
+    let vaddr = round_up(top, align);
+    image.ehdr.shoff = round_up(start + region.len, sec_align);
+    let total = image.ehdr.shoff + image.shdrs.len() as u64 * shdr_size;
+
+    let (moves, new_phdrs) = region.emit(image, start, vaddr, align)?;
+    sync_segments(image, &relocate, &follows, table_vaddr, new_phdrs.len());
+    image.phdrs.extend(new_phdrs);
+
+    fixup_dynamic_addrs(image, &moves);
+    sync_dynamic(image)?;
+
+    verify::run_with_page(image, total, page)?;
+    serialize::write_to(image, original, total, out)
 }
 
 /// Assign region-relative offsets to the `relocate`d sections starting at
@@ -439,8 +1193,8 @@ fn region_layout(image: &ElfImage<'_>, relocate: &[usize], start: u64) -> (Vec<u
 /// Move the `relocate`d sections to their assigned spots in the new region
 /// (file offset `region_off + rel`, address `region_vaddr + rel`). Moving a
 /// section corrupts anything that referenced its old address by value. DT_*
-/// tags are fixed via the returned records, so refuse when relocations or
-/// symbols point into a moved section.
+/// tags and segments are fixed via the returned records, so refuse when
+/// relocations or symbols point into a moved section.
 fn place_relocated(
     image: &mut ElfImage<'_>,
     relocate: &[usize],
@@ -448,10 +1202,15 @@ fn place_relocated(
     region_off: u64,
     region_vaddr: u64,
 ) -> Result<Vec<MovedSection>> {
-    let ranges: Vec<(u64, u64)> = relocate
+    let ranges: Vec<Span> = relocate
         .iter()
-        .map(|&i| (image.shdrs[i].addr, image.shdrs[i].size))
-        .filter(|&(addr, _)| addr != 0)
+        .filter(|&&i| image.shdrs[i].addr != 0)
+        .map(|&i| {
+            Span::new(
+                image.shdrs[i].addr,
+                image.shdrs[i].addr + image.shdrs[i].size,
+            )
+        })
         .collect();
     assert_no_address_refs(image, &ranges)?;
 
@@ -459,94 +1218,16 @@ fn place_relocated(
     for (&i, &rel) in relocate.iter().zip(region_offsets) {
         let len = section_len(image, i);
         let s = &mut image.shdrs[i];
-        if s.addr != 0 {
-            moves.push(MovedSection {
-                old_addr: s.addr,
-                old_size: s.size,
-                new_addr: region_vaddr + rel,
-            });
-        }
+        moves.push(MovedSection {
+            old_addr: s.addr,
+            old_size: s.size,
+            new_addr: region_vaddr + rel,
+        });
         s.offset = region_off + rel;
         s.addr = region_vaddr + rel;
         s.size = len;
     }
     Ok(moves)
-}
-
-/// The `PT_NOTE` covering the ld-cache note, identified while the file is
-/// still consistent so it is not confused with immovable notes like
-/// `.note.ABI-tag` after the move.
-fn ldcache_note_phdr(image: &ElfImage<'_>) -> Option<usize> {
-    let si = image.find_section(".note.nixos.ldcache")?;
-    let off = image.shdrs[si].offset;
-    image
-        .phdrs
-        .iter()
-        .position(|p| p.p_type == pt::NOTE && p.offset == off)
-}
-
-fn relayout(
-    image: &mut ElfImage<'_>,
-    original: &[u8],
-    grown: &[usize],
-    page_size: Option<u64>,
-    reclaim: bool,
-    out: &mut dyn std::io::Write,
-) -> Result<()> {
-    let sec_align = codec::dyn_size(image.enc.class) as u64; // sizeof(Elf_Off)
-    let phdr_size = codec::phdr_size(image.enc.class) as u64;
-    let shdr_size = codec::shdr_size(image.enc.class) as u64;
-    let ehdr_size = u64::from(image.ehdr.ehsize);
-    let orig_len = original.len() as u64;
-
-    let (region_start, relocate) = relocation_set(image, grown, reclaim);
-
-    let page = page_size_for(image, page_size);
-    let mut align = page;
-    let mut start_page = 0u64;
-    let mut base_vaddr = u64::MAX;
-    for p in &image.phdrs {
-        start_page = start_page.max(p.vaddr + p.memsz);
-        align = align.max(p.align);
-        if p.p_type == pt::LOAD {
-            base_vaddr = base_vaddr.min(p.vaddr);
-        }
-    }
-    let base_vaddr = if base_vaddr == u64::MAX {
-        0
-    } else {
-        base_vaddr
-    };
-    start_page = round_up(start_page, align);
-
-    // Region head: PHT (with entries for the new PT_LOADs) + SHT.
-    let phnum = image.phdrs.len() as u64;
-    let pht_size = |n: usize| round_up((phnum + n as u64) * phdr_size + ehdr_size, sec_align);
-    let sht_size = round_up(image.shdrs.len() as u64 * shdr_size, sec_align);
-    let region = Region::plan(image, relocate, |n| pht_size(n) + sht_size, page);
-
-    // The kernel passes AT_PHDR = base_vaddr + e_phoff, and the loader derives
-    // its load bias from PT_PHDR.vaddr, so every byte in the appended region
-    // must keep vaddr == base_vaddr + file_offset. Pick a file offset that also
-    // places the region past all existing segments to avoid overlap.
-    let min_off = start_page.saturating_sub(base_vaddr);
-    let start_off = round_up(region_start.unwrap_or(orig_len).max(min_off), align);
-    let region_vaddr = base_vaddr + start_off;
-    // +1: older binutils readelf rejects a PT_DYNAMIC as large as the file.
-    let total = start_off + region.len + 1;
-
-    let ldcache_phdr = ldcache_note_phdr(image);
-
-    image.ehdr.phoff = start_off;
-    image.ehdr.shoff = start_off + pht_size(region.loads);
-    let moves = region.emit(image, start_off, region_vaddr, region.data_len, align, page)?;
-
-    sync_segments(image, ldcache_phdr, region_vaddr);
-    fixup_dynamic_addrs(image, &moves);
-    sync_dynamic(image)?;
-
-    verify::run(image, total)?;
-    serialize::write_to(image, original, total, out)
 }
 
 /// True if any fixed-stride record in `sec` has its `width`-byte field at
@@ -569,84 +1250,51 @@ fn any_field(
     })
 }
 
-/// Error if any relocation target (`r_offset`) or symbol value (`st_value`) lands
-/// inside one of the address ranges about to be relocated.
-fn assert_no_address_refs(image: &ElfImage<'_>, ranges: &[(u64, u64)]) -> Result<()> {
+/// Whether any relocation target (`r_offset`) or symbol value (`st_value`)
+/// lands inside one of `ranges`. Only loaded tables matter at runtime;
+/// `.symtab` and friends are not mapped and legitimately carry stale
+/// `STT_SECTION` values after a move.
+fn has_address_refs(image: &ElfImage<'_>, ranges: &[Span]) -> bool {
+    address_ref_section(image, ranges).is_some()
+}
+
+/// The first loaded table with a relocation target or symbol value inside one
+/// of `ranges`.
+fn address_ref_section(image: &ElfImage<'_>, ranges: &[Span]) -> Option<usize> {
     if ranges.is_empty() {
-        return Ok(());
+        return None;
     }
-    let hits = |v: u64| ranges.iter().any(|&(a, sz)| v >= a && v < a + sz);
-    let elf64 = image.enc.class == Class::Elf64;
+    let hits = |v: u64| ranges.iter().any(|r| r.holds(v));
+    let elf64 = image.enc.class == ir::Class::Elf64;
     let ptr = if elf64 { 8 } else { 4 };
     // r_offset is the first field of Elf_Rel/Elf_Rela. st_value sits at offset
     // 8 (Elf64_Sym) or 4 (Elf32_Sym).
     let (rel_stride, rela_stride) = if elf64 { (16, 24) } else { (8, 12) };
     let (sym_stride, sym_off) = if elf64 { (24, 8) } else { (16, 4) };
 
-    for (i, s) in image.shdrs.iter().enumerate() {
-        // Only loaded tables matter at runtime; .symtab and friends are not
-        // mapped and legitimately carry stale STT_SECTION values after a move.
-        if s.flags & shf::ALLOC == 0 {
-            continue;
+    (0..image.shdrs.len()).find(|&i| {
+        let s = &image.shdrs[i];
+        if s.flags & shf::ALLOC == 0 || s.size == 0 {
+            return false;
         }
-        let referenced = match s.sh_type {
+        match s.sh_type {
             sht::RELA => any_field(image, i, rela_stride, 0, ptr, hits),
             sht::REL => any_field(image, i, rel_stride, 0, ptr, hits),
             sht::DYNSYM | sht::SYMTAB => any_field(image, i, sym_stride, sym_off, ptr, hits),
-            _ => continue,
-        };
-        if referenced {
-            return Err(Error::Unsupported(format!(
-                "cannot relocate section referenced by {} entries at its address",
-                image.section_name(i).unwrap_or("?")
-            )));
+            _ => false,
         }
-    }
-    Ok(())
+    })
 }
 
-/// Re-point `PT_PHDR/PT_DYNAMIC/PT_INTERP` and the ld-cache `PT_NOTE` at their
-/// (possibly moved) targets. `phdr_vaddr` is the virtual address of the
-/// relocated program header table.
-fn sync_segments(image: &mut ElfImage<'_>, ldcache_phdr: Option<usize>, phdr_vaddr: u64) {
-    let phoff = image.ehdr.phoff;
-    let pht_bytes = image.phdrs.len() as u64 * codec::phdr_size(image.enc.class) as u64;
-    let extent = |i: usize| {
-        let s = &image.shdrs[i];
-        (s.offset, s.addr, s.size)
-    };
-    let interp = image.find_section(".interp").map(extent);
-    let abiflags = image.find_section(".MIPS.abiflags").map(extent);
-    let ldcache = image.find_section(".note.nixos.ldcache").map(extent);
-    if let (Some(pi), Some((off, addr, size))) = (ldcache_phdr, ldcache) {
-        set_segment(&mut image.phdrs[pi], off, addr, size);
+/// Error if [`has_address_refs`] holds.
+fn assert_no_address_refs(image: &ElfImage<'_>, ranges: &[Span]) -> Result<()> {
+    if let Some(i) = address_ref_section(image, ranges) {
+        return Err(Error::Unsupported(format!(
+            "cannot relocate a section referenced at its address by {}",
+            image.section_name(i).unwrap_or("?")
+        )));
     }
-    let dynamic = image
-        .shdrs
-        .iter()
-        .position(|s| s.sh_type == sht::DYNAMIC)
-        .map(extent);
-    for p in &mut image.phdrs {
-        match p.p_type {
-            pt::PHDR => set_segment(p, phoff, phdr_vaddr, pht_bytes),
-            pt::INTERP => {
-                if let Some((off, addr, size)) = interp {
-                    set_segment(p, off, addr, size);
-                }
-            }
-            pt::DYNAMIC => {
-                if let Some((off, addr, size)) = dynamic {
-                    set_segment(p, off, addr, size);
-                }
-            }
-            pt::MIPS_ABIFLAGS => {
-                if let Some((off, addr, size)) = abiflags {
-                    set_segment(p, off, addr, size);
-                }
-            }
-            _ => {}
-        }
-    }
+    Ok(())
 }
 
 fn set_segment(p: &mut Phdr, off: u64, addr: u64, size: u64) {
@@ -657,6 +1305,95 @@ fn set_segment(p: &mut Phdr, off: u64, addr: u64, size: u64) {
     p.memsz = size;
 }
 
+/// Span sections `first..=last` (in address order) as one segment.
+fn span_sections(image: &ElfImage<'_>, first: usize, last: usize) -> (u64, u64, u64) {
+    let a = &image.shdrs[first];
+    let end = image.shdrs[last].offset + image.shdrs[last].size;
+    (a.offset, a.addr, end - a.offset)
+}
+
+/// Re-point `PT_PHDR` (at `phdr_vaddr`, if it moved) and every segment that
+/// framed a relocated section; split note segments over both moved and retained
+/// notes, adding the retained half as a new entry. `extra` is the number of
+/// segments the caller is about to add, so `PT_PHDR` gets the final table size.
+fn sync_segments(
+    image: &mut ElfImage<'_>,
+    relocate: &[usize],
+    follows: &[Follow],
+    phdr_vaddr: Option<u64>,
+    extra: usize,
+) {
+    sync_phdr_segment(image, phdr_vaddr, extra);
+    let mut added = Vec::new();
+    // One `Follow` per segment, in table order.
+    for (pi, &kept_or_moved) in follows.iter().enumerate() {
+        if matches!(image.phdrs[pi].p_type, ir::pt::LOAD | ir::pt::PHDR) {
+            continue;
+        }
+        let p = &image.phdrs[pi];
+        let (p_type, flags, align) = (p.p_type, p.flags, p.align);
+        // The ld-cache note's placeholder carries no data until the note moves.
+        let placeholder = p_type == ir::pt::NOTE && p.filesz == 0;
+        let note = relocate
+            .iter()
+            .copied()
+            .find(|&i| image.section_name(i) == Some(".note.nixos.ldcache"));
+        let follow = match kept_or_moved {
+            Follow::Kept if placeholder => note.map_or(Follow::Kept, Follow::Section),
+            f => f,
+        };
+        match follow {
+            Follow::Section(i) => {
+                let (off, addr, size) = span_sections(image, i, i);
+                set_segment(&mut image.phdrs[pi], off, addr, size);
+            }
+            Follow::Notes { first, last } => {
+                let (off, addr, size) = span_sections(image, first, last);
+                set_segment(&mut image.phdrs[pi], off, addr, size);
+            }
+            Follow::Split {
+                first,
+                last,
+                first_kept,
+                last_kept,
+            } => {
+                let (off, addr, size) = span_sections(image, first, last);
+                set_segment(&mut image.phdrs[pi], off, addr, size);
+                let (off, addr, size) = span_sections(image, first_kept, last_kept);
+                added.push(Phdr {
+                    p_type,
+                    flags,
+                    offset: off,
+                    vaddr: addr,
+                    paddr: addr,
+                    filesz: size,
+                    memsz: size,
+                    align,
+                });
+            }
+            Follow::Kept => {}
+        }
+    }
+    image.phdrs.extend(added);
+}
+
+/// Point `PT_PHDR` at the program header table: `e_phoff`, `phdr_vaddr` when it
+/// moved, and room for `extra` more entries.
+fn sync_phdr_segment(image: &mut ElfImage<'_>, phdr_vaddr: Option<u64>, extra: usize) {
+    let Some(i) = image.phdrs.iter().position(|p| p.p_type == ir::pt::PHDR) else {
+        return;
+    };
+    let len = (image.phdrs.len() + extra) as u64 * u64::from(image.ehdr.phentsize);
+    let p = &mut image.phdrs[i];
+    p.offset = image.ehdr.phoff;
+    if let Some(v) = phdr_vaddr {
+        p.vaddr = v;
+        p.paddr = v;
+    }
+    p.filesz = len;
+    p.memsz = len;
+}
+
 /// Rebase the address-valued dynamic tags that point into a relocated section,
 /// then refresh `DT_STRSZ`. The tag set mirrors glibc's `ADJUST_DYN_INFO` plus the
 /// init/fini and array pointers: anything the loader treats as an address. By
@@ -664,24 +1401,24 @@ fn set_segment(p: &mut Phdr, off: u64, addr: u64, size: u64) {
 /// section is handled, not just the few an operation is known to touch.
 fn fixup_dynamic_addrs(image: &mut ElfImage<'_>, moves: &[MovedSection]) {
     const ADDR_TAGS: &[i64] = &[
-        dt::HASH,
-        dt::PLTGOT,
-        dt::STRTAB,
-        dt::SYMTAB,
-        dt::RELA,
-        dt::REL,
-        dt::JMPREL,
-        dt::VERSYM,
-        dt::VERNEED,
-        dt::VERDEF,
-        dt::GNU_HASH,
-        dt::RELR,
-        dt::INIT,
-        dt::FINI,
-        dt::INIT_ARRAY,
-        dt::FINI_ARRAY,
-        dt::PREINIT_ARRAY,
-        dt::MIPS_XHASH,
+        ir::dt::HASH,
+        ir::dt::PLTGOT,
+        ir::dt::STRTAB,
+        ir::dt::SYMTAB,
+        ir::dt::RELA,
+        ir::dt::REL,
+        ir::dt::JMPREL,
+        ir::dt::VERSYM,
+        ir::dt::VERNEED,
+        ir::dt::VERDEF,
+        ir::dt::GNU_HASH,
+        ir::dt::RELR,
+        ir::dt::INIT,
+        ir::dt::FINI,
+        ir::dt::INIT_ARRAY,
+        ir::dt::FINI_ARRAY,
+        ir::dt::PREINIT_ARRAY,
+        ir::dt::MIPS_XHASH,
     ];
     for d in &mut image.dynamic {
         if !ADDR_TAGS.contains(&d.tag) {
@@ -698,7 +1435,7 @@ fn fixup_dynamic_addrs(image: &mut ElfImage<'_>, moves: &[MovedSection]) {
     // DT_STRSZ tracks the .dynstr size, the one string table that can grow.
     if let Some(size) = image.find_section(".dynstr").map(|i| image.shdrs[i].size) {
         for d in &mut image.dynamic {
-            if d.tag == dt::STRSZ {
+            if d.tag == ir::dt::STRSZ {
                 d.val = size;
             }
         }
@@ -706,22 +1443,26 @@ fn fixup_dynamic_addrs(image: &mut ElfImage<'_>, moves: &[MovedSection]) {
 }
 
 /// `DT_MIPS_RLD_MAP_REL` holds the offset from the tag's own in-memory address to
-/// the .`rld_map` debug pointer, so it must be recomputed whenever .dynamic or
+/// .`rld_map` debug pointer, so it must be recomputed whenever .dynamic or
 /// .`rld_map` moves. Absent .`rld_map`, mirror patchelf and store 0.
 fn fixup_mips_rld_map_rel(image: &mut ElfImage<'_>) {
-    if !image.dynamic.iter().any(|d| d.tag == dt::MIPS_RLD_MAP_REL) {
+    if !image
+        .dynamic
+        .iter()
+        .any(|d| d.tag == ir::dt::MIPS_RLD_MAP_REL)
+    {
         return;
     }
     let stride = codec::dyn_size(image.enc.class) as u64;
     let dyn_addr = dyn_idx(image).map_or(0, |i| image.shdrs[i].addr);
     let rld = image.find_section(".rld_map").map(|i| image.shdrs[i].addr);
-    let mask = if image.enc.class == Class::Elf32 {
+    let mask = if image.enc.class == ir::Class::Elf32 {
         0xffff_ffff
     } else {
         u64::MAX
     };
     for (i, d) in image.dynamic.iter_mut().enumerate() {
-        if d.tag == dt::MIPS_RLD_MAP_REL {
+        if d.tag == ir::dt::MIPS_RLD_MAP_REL {
             d.val = rld.map_or(0, |r| {
                 r.wrapping_sub(i as u64 * stride).wrapping_sub(dyn_addr) & mask
             });

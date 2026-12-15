@@ -40,9 +40,11 @@ fn an_overlay_stays_at_the_file_end() {
     assert_runs(&file);
 }
 
-/// Without an overlay the cheaper append path is still taken.
+/// Without an overlay the section header table is written last, ending exactly
+/// at EOF: the convention the reference patchelf keeps and that its test
+/// helper `pad-to-page` relies on.
 #[test]
-fn a_file_without_an_overlay_still_appends() {
+fn a_file_without_an_overlay_puts_the_section_table_last() {
     if !zig_available() {
         return;
     }
@@ -53,10 +55,11 @@ fn a_file_without_an_overlay_still_appends() {
 
     let data = fs::read(&file).unwrap();
     let img = parser::parse(&data).unwrap();
+    let end = img.ehdr.shoff + img.shdrs.len() as u64 * u64::from(img.ehdr.shentsize);
+    assert_eq!(end, data.len() as u64, "section header table is not last");
     assert!(
         img.ehdr.shoff >= before,
-        "section header table at {:#x} landed below the original end {before:#x}, \
-         so the append path was not taken",
+        "section header table at {:#x} landed below the original end {before:#x}",
         img.ehdr.shoff
     );
     assert_runs(&file);
