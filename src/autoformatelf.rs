@@ -237,7 +237,7 @@ where
         // These options take zero or more values (argparse nargs="*"); lexopt's
         // values() errors when none follow, so treat that as an empty list.
         let multi = |p: &mut lexopt::Parser| -> Vec<OsString> {
-            p.values().map(Iterator::collect).unwrap_or_default()
+            p.values().map_or(Vec::default(), Iterator::collect)
         };
         let paths = |p: &mut lexopt::Parser| multi(p).into_iter().map(PathBuf::from);
         match arg {
@@ -796,6 +796,6 @@ mod tests {
 
     #[test]
     fn dlopen_json_empty_when_absent() {
-        assert!(parse_dlopen_json("[]").is_empty());
+        assert_eq!(parse_dlopen_json("[]"), Vec::<Vec<String>>::new());
     }
 }
