@@ -221,10 +221,11 @@ fn pht_fits_in_place(image: &ElfImage<'_>) -> bool {
             // it in) is its container, not an occupant.
             s.contains(t) || !s.overlaps(t)
         })
+        // The LOADs are the table's container and PT_PHDR its own record.
         && image
             .phdrs
             .iter()
-            .filter(|p| p.p_type != ir::pt::PHDR)
+            .filter(|p| !matches!(p.p_type, ir::pt::PHDR | ir::pt::LOAD))
             .filter_map(seg_span)
             .all(|s| !s.overlaps(t))
 }
@@ -1228,7 +1229,9 @@ fn relayout_appended(
     remove_loads(image, prior.as_ref());
     let base = base_set(image, grown, region_start);
     drop_emptied_loads(image, &base);
-    let new_loads = if base
+    let new_loads = if base.is_empty() {
+        0
+    } else if base
         .iter()
         .any(|&i| image.shdrs[i].flags & shf::EXECINSTR != 0)
     {
@@ -1237,7 +1240,19 @@ fn relayout_appended(
         1
     };
 
-    let (_, relocate, follows) = settle_table(image, &base, region_start, new_loads, debug)?;
+    let (table_vaddr, relocate, follows) =
+        settle_table(image, &base, region_start, new_loads, debug)?;
+    // Only the table changed (it grew into room that was already there, or
+    // moved behind the ELF header): nothing to append, write in place.
+    if relocate.is_empty() {
+        sync_segments(image, &relocate, &follows, table_vaddr, 0);
+        sync_dynamic(image)?;
+        verify::run_with_page(image, orig_len, page)?;
+        return Ok(serialize::Placement {
+            total: orig_len,
+            ..serialize::Placement::default()
+        });
+    }
     if debug {
         let names: Vec<&str> = relocate
             .iter()

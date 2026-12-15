@@ -11,7 +11,9 @@
 //! * an executable's header LOAD sits one page below the original image and is
 //!   grown in place on later runs;
 //! * hostile headers (a `p_align` of 2^30) cannot blow the output up, and a
-//!   refused relayout leaves no temporary file behind.
+//!   refused relayout leaves no temporary file behind;
+//! * growing only the program header table (e.g. `--set-execstack`) rewrites
+//!   the file in place rather than adding an empty segment.
 //!
 //! The binutils checks need `strip`/`objcopy` for the fixtures' architecture
 //! (`x86_64`), so they skip on other hosts and when the tools are absent.
@@ -388,6 +390,18 @@ fn set_flags(data: &mut [u8], at: usize, flags: u32) {
     data[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
 }
 
+/// Delete every program header but the ones listed in `keep` (their current
+/// indices), in place: the survivors move up within the table and `e_phnum`
+/// shrinks, leaving the rest of the file (and the dead bytes behind the table)
+/// untouched — what a post-processor editing headers in place would do.
+fn drop_phdrs(data: &mut [u8], phoff: usize, entsize: usize, keep: &[usize]) {
+    for (j, &i) in keep.iter().enumerate() {
+        let src = data[phoff + i * entsize..phoff + (i + 1) * entsize].to_vec();
+        data[phoff + j * entsize..phoff + (j + 1) * entsize].copy_from_slice(&src);
+    }
+    data[56..58].copy_from_slice(&u16::try_from(keep.len()).unwrap().to_le_bytes());
+}
+
 /// A `PT_LOAD` claiming an absurd alignment must not drive the appended
 /// region's placement: the output stays in proportion and the new LOAD gets
 /// the page size, as with the reference implementation.
@@ -483,4 +497,50 @@ fn refused_relayout_leaves_no_temp_file() {
         vec![std::ffi::OsString::from("bin")],
         "temporary file left behind"
     );
+}
+
+/// Growing only the program header table (`--set-execstack` adding
+/// `PT_GNU_STACK` where a post-processor deleted it) fits behind the dead
+/// entries: the file is rewritten in place, with no empty segment appended.
+#[test]
+fn table_growth_alone_adds_no_segment() {
+    if !zig_available() {
+        return;
+    }
+    let file = copy("exe-dyn-le", "table-only");
+    let mut data = std::fs::read(&file).unwrap();
+    let img = parser::parse(&data).unwrap();
+    assert!(
+        img.phdrs.iter().any(|p| p.p_type == pt::GNU_STACK),
+        "fixture has PT_GNU_STACK to drop"
+    );
+    let loads_before = loads(&img).len();
+    let keep: Vec<usize> = (0..img.phdrs.len())
+        .filter(|&i| !matches!(img.phdrs[i].p_type, pt::GNU_STACK | pt::NOTE | pt::NULL))
+        .collect();
+    let (phoff, entsize) = (
+        usize::try_from(img.ehdr.phoff).unwrap(),
+        usize::from(img.ehdr.phentsize),
+    );
+    drop(img);
+    drop_phdrs(&mut data, phoff, entsize, &keep);
+    std::fs::write(&file, &data).unwrap();
+    let size = data.len() as u64;
+
+    patch(&file, &["--set-execstack"]);
+    assert_eq!(out(&file, "--print-execstack").trim(), "execstack: X");
+    let img = read(&file);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().len(),
+        size,
+        "grew the file for a table-only change"
+    );
+    assert_eq!(loads(&img).len(), loads_before, "added a PT_LOAD");
+    assert!(
+        loads(&img).iter().all(|p| p.filesz > 0),
+        "an empty PT_LOAD was appended"
+    );
+    assert_table_behind_elf_header(&file);
+    drop(img);
+    assert_runs(&file);
 }
