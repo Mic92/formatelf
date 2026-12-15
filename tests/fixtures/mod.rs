@@ -52,6 +52,13 @@ const SPECS: &[(&str, &str, &str, &[&str])] = &[
         "x86_64-linux-gnu",
         "sample_bigbss.c",
         &["-fPIE", "-pie", "-Wl,-rpath,/opt/custom/lib"],
+    ), // 32-bit little-endian dynamic PIE: the Elf32 append path (phentsize 32,
+    // 32-bit offsets) alongside the big-endian 32-bit fixtures.
+    (
+        "exe-i386-dyn-le",
+        "x86-linux-gnu",
+        "sample.c",
+        &["-fPIE", "-pie", "-Wl,-rpath,/opt/custom/lib"],
     ),
     // Shared object carrying a DT_SONAME.
     (
