@@ -123,6 +123,17 @@ pub fn copy_from(src: &Path, suffix: &str) -> PathBuf {
     dst
 }
 
+/// A copy of `src` at `dst`, writable: `std::fs::copy` keeps the source's
+/// mode, and a fixture from the Nix store is read-only, which the build user
+/// of a `nix flake check` then cannot overwrite or write into.
+pub fn copy_to(src: &Path, dst: &Path) {
+    let _ = std::fs::remove_file(dst);
+    std::fs::copy(src, dst).unwrap();
+    let mut perms = std::fs::metadata(dst).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(dst, perms).unwrap();
+}
+
 fn env_paths(vars: &[&str]) -> Vec<PathBuf> {
     vars.iter()
         .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
