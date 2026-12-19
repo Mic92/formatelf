@@ -139,6 +139,7 @@ pub fn toolchain_exes() -> Vec<PathBuf> {
         // Feature-driven shapes: TLS (PT_TLS) and a many-NEEDED binary with a
         // heavy .dynamic that stresses PHT relocation.
         "TC_TLS",
+        "TC_TLS_EXPORTED",
         "TC_MANY_NEEDED",
     ])
 }
