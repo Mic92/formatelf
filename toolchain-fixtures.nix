@@ -167,6 +167,9 @@ in
   TC_STRIPPED = mkStripped;
   TC_RELR = mkRelr;
   TC_TLS = mkCFlags stdenv "tls" "$CC -O2 ${./tests/samples/sample_tls.c} -o hello";
+  TC_TLS_EXPORTED =
+    mkCFlags stdenv "tls-exported"
+      "$CC -O2 -rdynamic ${./tests/samples/sample_tls_exported.c} -o hello";
   TC_STATIC_PIE =
     mkCFlags pkgsMusl.stdenv "static-pie"
       "$CC -static-pie -fPIE ${./tests/samples/sample.c} -o hello";
