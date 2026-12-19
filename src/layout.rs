@@ -550,14 +550,14 @@ fn relayout(
 }
 
 /// True if any fixed-stride record in `sec` has its `width`-byte field at
-/// offset `fo` satisfying `pred`.
+/// offset `fo` satisfying `pred`, which also gets the whole record.
 fn any_field(
     image: &ElfImage<'_>,
     sec: usize,
     stride: usize,
     fo: usize,
     width: usize,
-    pred: impl Fn(u64) -> bool,
+    pred: impl Fn(&[u8], u64) -> bool,
 ) -> bool {
     let e = image.enc.endian;
     image.section_data[sec].chunks_exact(stride).any(|r| {
@@ -565,13 +565,14 @@ fn any_field(
             8 => e.read_u64(r, fo),
             _ => u64::from(e.read_u32(r, fo)),
         };
-        pred(v)
+        pred(r, v)
     })
 }
 
 /// Error if any relocation target (`r_offset`) or symbol value (`st_value`) lands
 /// inside one of the address ranges about to be relocated.
 fn assert_no_address_refs(image: &ElfImage<'_>, ranges: &[(u64, u64)]) -> Result<()> {
+    const STT_TLS: u8 = 6;
     if ranges.is_empty() {
         return Ok(());
     }
@@ -579,9 +580,9 @@ fn assert_no_address_refs(image: &ElfImage<'_>, ranges: &[(u64, u64)]) -> Result
     let elf64 = image.enc.class == Class::Elf64;
     let ptr = if elf64 { 8 } else { 4 };
     // r_offset is the first field of Elf_Rel/Elf_Rela. st_value sits at offset
-    // 8 (Elf64_Sym) or 4 (Elf32_Sym).
+    // 8 (Elf64_Sym) or 4 (Elf32_Sym), st_info at 4 or 12.
     let (rel_stride, rela_stride) = if elf64 { (16, 24) } else { (8, 12) };
-    let (sym_stride, sym_off) = if elf64 { (24, 8) } else { (16, 4) };
+    let (sym_stride, sym_off, sym_info) = if elf64 { (24, 8, 4) } else { (16, 4, 12) };
 
     for (i, s) in image.shdrs.iter().enumerate() {
         // Only loaded tables matter at runtime; .symtab and friends are not
@@ -590,9 +591,12 @@ fn assert_no_address_refs(image: &ElfImage<'_>, ranges: &[(u64, u64)]) -> Result
             continue;
         }
         let referenced = match s.sh_type {
-            sht::RELA => any_field(image, i, rela_stride, 0, ptr, hits),
-            sht::REL => any_field(image, i, rel_stride, 0, ptr, hits),
-            sht::DYNSYM | sht::SYMTAB => any_field(image, i, sym_stride, sym_off, ptr, hits),
+            sht::RELA => any_field(image, i, rela_stride, 0, ptr, |_, v| hits(v)),
+            sht::REL => any_field(image, i, rel_stride, 0, ptr, |_, v| hits(v)),
+            // A TLS symbol's value is an offset into the TLS block, not an address.
+            sht::DYNSYM | sht::SYMTAB => any_field(image, i, sym_stride, sym_off, ptr, |r, v| {
+                r[sym_info] & 0xf != STT_TLS && hits(v)
+            }),
             _ => continue,
         };
         if referenced {
